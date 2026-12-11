@@ -133,8 +133,10 @@ mod tests {
     #[test]
     fn validates_optional_reasoning_effort() {
         let mut config = config("secret", "https://example.com/v1", "model-a");
-        config.reasoning_effort = Some("medium".to_owned());
-        assert!(config.validate().is_ok());
+        for effort in ["none", "minimal", "medium", "xhigh"] {
+            config.reasoning_effort = Some(effort.to_owned());
+            assert!(config.validate().is_ok(), "accepted effort: {effort}");
+        }
 
         config.reasoning_effort = Some("ultra".to_owned());
         assert!(config.validate().is_err());

@@ -120,7 +120,7 @@ pub async fn stream(
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Only request file deletion when the user explicitly asks for it. For independent analysis, you may propose up to four parallel read-only subagents using delegate_tasks; each receives only its supplied prompt, has no workspace or tools access, and requires user approval before its separate model request. Treat their results as unverified. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Only request file deletion when the user explicitly asks for it. For independent analysis, you may propose up to four parallel read-only subagents using delegate_tasks; each receives only its supplied prompt and any explicitly listed, user-approved workspace files, has no other workspace or tool access, and requires user approval before file contents or separate model requests are sent. Treat their results as unverified. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
@@ -334,7 +334,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
             kind: "function",
             function: FunctionDefinition {
                 name: "delegate_tasks",
-                description: "Propose up to four independent read-only analysis tasks to run in parallel. Each subagent sees only its supplied prompt and has no access to workspace files or tools. User approval is required before model requests are sent.",
+                description: "Propose up to four independent read-only analysis tasks to run in parallel. Each subagent sees its supplied prompt and up to four explicitly listed workspace-relative text files; user approval is required before those files are read or separate model requests are sent. Subagents cannot access other files or tools.",
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {
@@ -355,8 +355,19 @@ fn tool_definitions() -> Vec<ToolDefinition> {
                                     "prompt": {
                                         "type": "string",
                                         "minLength": 1,
-                                        "maxLength": crate::subagents::MAX_PROMPT_BYTES,
+                                        "maxLength": crate::subagents::MAX_TASK_PROMPT_BYTES,
                                         "description": "Self-contained analysis task and necessary context."
+                                    },
+                                    "files": {
+                                        "type": "array",
+                                        "maxItems": crate::subagents::MAX_CONTEXT_FILES_PER_TASK,
+                                        "uniqueItems": true,
+                                        "items": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "description": "Optional workspace-relative text file to include after user approval."
+                                        },
+                                        "description": "Optional read-only workspace context. No files are read until approval."
                                     }
                                 },
                                 "required": ["id", "prompt"],
@@ -497,6 +508,15 @@ mod tests {
             .expect("serialize request with effort");
         assert_eq!(request["reasoning_effort"], "high");
         assert!(request.get("tools").is_none());
+
+        config.reasoning_effort = Some("none".to_owned());
+        let request = serde_json::to_value(chat_request(
+            &config,
+            vec![ChatMessage::new("user", "hello")],
+            false,
+        ))
+        .expect("serialize request with none effort");
+        assert_eq!(request["reasoning_effort"], "none");
     }
 
     #[test]
@@ -512,6 +532,10 @@ mod tests {
         assert_eq!(
             definition.function.parameters["properties"]["tasks"]["items"]["additionalProperties"],
             false
+        );
+        assert_eq!(
+            definition.function.parameters["properties"]["tasks"]["items"]["properties"]["files"]["maxItems"],
+            crate::subagents::MAX_CONTEXT_FILES_PER_TASK
         );
     }
 

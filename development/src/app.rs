@@ -7,7 +7,7 @@ use anyhow::{Context, bail};
 use reqwest::Client;
 use serde::Deserialize;
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
@@ -33,7 +33,7 @@ enum ApprovedOperation {
     SearchFiles { path: String, query: String },
     WriteFile(String),
     DeleteFile,
-    DelegateTasks(Vec<crate::subagents::SubagentTask>),
+    DelegateTasks(Vec<PendingSubagentTask>),
     RunCommand { program: String, args: Vec<String> },
     RunRust(String),
 }
@@ -42,6 +42,13 @@ struct PendingApproval {
     tool_call_id: Option<String>,
     path: String,
     operation: ApprovedOperation,
+}
+
+#[derive(Clone)]
+struct PendingSubagentTask {
+    id: String,
+    prompt: String,
+    files: Vec<String>,
 }
 
 struct FileWatch {
@@ -86,7 +93,18 @@ impl PendingApproval {
                 tasks.len(),
                 tasks
                     .iter()
-                    .map(|task| format!("{}: {}", task.id, task.prompt))
+                    .map(|task| {
+                        format!(
+                            "{}: {}\nRead-only workspace files: {}",
+                            task.id,
+                            task.prompt,
+                            if task.files.is_empty() {
+                                "(none)".to_owned()
+                            } else {
+                                task.files.join(", ")
+                            }
+                        )
+                    })
                     .collect::<Vec<_>>()
                     .join("\n\n")
             ),
@@ -237,6 +255,8 @@ struct DelegateTasksArguments {
 struct DelegateTaskArguments {
     id: String,
     prompt: String,
+    #[serde(default)]
+    files: Vec<String>,
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
@@ -958,12 +978,13 @@ fn prepare_next_approval(
                 let tasks = arguments
                     .tasks
                     .into_iter()
-                    .map(|task| crate::subagents::SubagentTask {
+                    .map(|task| PendingSubagentTask {
                         id: task.id,
                         prompt: task.prompt,
+                        files: task.files,
                     })
                     .collect::<Vec<_>>();
-                match crate::subagents::validate_tasks(&tasks) {
+                match validate_delegate_tasks(&tasks, workspace) {
                     Ok(()) => {
                         *pending_approval = Some(PendingApproval {
                             tool_call_id: Some(call.id),
@@ -1210,12 +1231,23 @@ fn approve_pending_action(
         let Some(tool_call_id) = tool_call_id else {
             bail!("Subagent delegation must originate from a model tool request");
         };
+        let tasks = match materialize_subagent_tasks(&workspace, tasks) {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                let message = format!("Approved subagent context could not be prepared: {error:#}");
+                state
+                    .messages
+                    .push(ChatMessage::tool_result(tool_call_id, message.clone()));
+                state.ui.status = message;
+                continue_after_tool_actions(state, context)?;
+                return Ok(());
+            }
+        };
         *state.request_in_flight = true;
         state.ui.status = format!(
             "Running {} approved read-only subagents in parallel...",
-            tasks.len()
+            tasks.len(),
         );
-        let tasks = tasks.clone();
         let client = context.client.clone();
         let config = context.config.clone();
         let event_tx = context.event_tx.clone();
@@ -1360,7 +1392,7 @@ fn start_followup_turn(
 
 fn format_subagent_outcomes(outcomes: &[crate::subagents::SubagentOutcome]) -> String {
     let mut result = String::from(
-        "Parallel subagent results (read-only, based only on each supplied prompt; verify before acting):",
+        "Parallel subagent results (read-only, based only on supplied tasks and approved file context; verify before acting):",
     );
     for outcome in outcomes {
         match outcome {
@@ -1373,6 +1405,84 @@ fn format_subagent_outcomes(outcomes: &[crate::subagents::SubagentOutcome]) -> S
         }
     }
     result
+}
+
+fn validate_delegate_tasks(tasks: &[PendingSubagentTask], workspace: &Path) -> anyhow::Result<()> {
+    let task_prompts = tasks
+        .iter()
+        .map(|task| {
+            if task.prompt.len() > crate::subagents::MAX_TASK_PROMPT_BYTES {
+                bail!(
+                    "Subagent task prompts cannot exceed {} bytes",
+                    crate::subagents::MAX_TASK_PROMPT_BYTES
+                );
+            }
+            Ok(crate::subagents::SubagentTask {
+                id: task.id.clone(),
+                prompt: task.prompt.clone(),
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    crate::subagents::validate_tasks(&task_prompts)?;
+
+    for task in tasks {
+        if task.files.len() > crate::subagents::MAX_CONTEXT_FILES_PER_TASK {
+            bail!(
+                "Each subagent can receive at most {} workspace files",
+                crate::subagents::MAX_CONTEXT_FILES_PER_TASK
+            );
+        }
+        let mut unique_files = HashSet::with_capacity(task.files.len());
+        for file in &task.files {
+            if !unique_files.insert(file) {
+                bail!("Subagent context file paths must be unique");
+            }
+            crate::tools::validate_read_target(workspace, file)
+                .with_context(|| format!("Invalid subagent context file `{file}`"))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn materialize_subagent_tasks(
+    workspace: &Path,
+    tasks: &[PendingSubagentTask],
+) -> anyhow::Result<Vec<crate::subagents::SubagentTask>> {
+    validate_delegate_tasks(tasks, workspace)?;
+    tasks
+        .iter()
+        .map(|task| {
+            let mut prompt = task.prompt.clone();
+            let mut context_bytes = 0usize;
+            for file in &task.files {
+                let contents = crate::tools::read_text_file(workspace, file)
+                    .with_context(|| format!("Could not read approved subagent context file `{file}`"))?;
+                context_bytes = context_bytes.saturating_add(contents.len());
+                if context_bytes > crate::subagents::MAX_CONTEXT_BYTES_PER_TASK {
+                    bail!(
+                        "Approved context for subagent `{}` exceeds {} bytes",
+                        task.id,
+                        crate::subagents::MAX_CONTEXT_BYTES_PER_TASK
+                    );
+                }
+                prompt.push_str(&format!(
+                    "\n\nUser-approved read-only workspace context from `{file}`:\n```text\n{contents}\n```"
+                ));
+            }
+            if prompt.len() > crate::subagents::MAX_PROMPT_BYTES {
+                bail!(
+                    "Subagent `{}` prompt and file context exceed {} bytes",
+                    task.id,
+                    crate::subagents::MAX_PROMPT_BYTES
+                );
+            }
+            Ok(crate::subagents::SubagentTask {
+                id: task.id.clone(),
+                prompt,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1420,10 +1530,16 @@ mod tests {
     #[test]
     fn model_subagent_requests_wait_for_user_approval() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
+        fs::create_dir(workspace.path().join("src")).expect("create source directory");
+        fs::write(
+            workspace.path().join("src/lib.rs"),
+            "pub fn answer() -> u8 { 42 }",
+        )
+        .expect("write source fixture");
         let call = ToolCall {
             id: "call_agents".to_owned(),
             name: "delegate_tasks".to_owned(),
-            arguments: r#"{"tasks":[{"id":"api","prompt":"Analyze the provider API"},{"id":"tests","prompt":"Review test gaps"}]}"#
+            arguments: r#"{"tasks":[{"id":"api","prompt":"Analyze the provider API","files":["src/lib.rs"]},{"id":"tests","prompt":"Review test gaps"}]}"#
                 .to_owned(),
         };
         let mut queued = VecDeque::from([call]);
@@ -1447,10 +1563,68 @@ mod tests {
         ));
         let preview = pending.as_ref().expect("pending approval").preview();
         assert!(preview.contains("Analyze the provider API"));
+        assert!(preview.contains("src/lib.rs"));
+        assert!(!preview.contains("pub fn answer"));
         assert!(preview.contains("read-only"));
         assert!(ui.status.contains("Review their tasks"));
         assert!(ui.status.contains("/approve or /deny"));
         assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn materializes_bounded_workspace_file_context() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        fs::create_dir(workspace.path().join("src")).expect("create source directory");
+        fs::write(
+            workspace.path().join("src/lib.rs"),
+            "pub fn answer() -> u8 { 42 }",
+        )
+        .expect("write source fixture");
+        let tasks = vec![PendingSubagentTask {
+            id: "inspect".to_owned(),
+            prompt: "Explain the public API.".to_owned(),
+            files: vec!["src/lib.rs".to_owned()],
+        }];
+
+        let materialized =
+            materialize_subagent_tasks(workspace.path(), &tasks).expect("read approved context");
+        assert!(
+            materialized[0]
+                .prompt
+                .contains("User-approved read-only workspace context")
+        );
+        assert!(
+            materialized[0]
+                .prompt
+                .contains("pub fn answer() -> u8 { 42 }")
+        );
+
+        fs::write(
+            workspace.path().join("src/lib.rs"),
+            "x".repeat(crate::subagents::MAX_CONTEXT_BYTES_PER_TASK + 1),
+        )
+        .expect("write oversized context fixture");
+        assert!(materialize_subagent_tasks(workspace.path(), &tasks).is_err());
+
+        let invalid = vec![PendingSubagentTask {
+            id: "inspect".to_owned(),
+            prompt: "Read outside the workspace.".to_owned(),
+            files: vec!["../outside.rs".to_owned()],
+        }];
+        assert!(materialize_subagent_tasks(workspace.path(), &invalid).is_err());
+    }
+
+    #[test]
+    fn subagent_context_file_count_is_bounded() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let task = PendingSubagentTask {
+            id: "inspect".to_owned(),
+            prompt: "Inspect selected files.".to_owned(),
+            files: (0..=crate::subagents::MAX_CONTEXT_FILES_PER_TASK)
+                .map(|index| format!("file-{index}.rs"))
+                .collect(),
+        };
+        assert!(validate_delegate_tasks(&[task], workspace.path()).is_err());
     }
 
     #[test]

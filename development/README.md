@@ -50,8 +50,9 @@ single-line. Prompt history is kept in memory only.
 The option is only sent when set; providers that do not support it can leave it
 unset in configuration. The model may also propose up to four independent
 `delegate_tasks` for parallel analysis. Review the task prompts and approve
-before the extra model requests run; those read-only subagents receive only
-their supplied prompts and cannot inspect workspace files or call tools.
+before the extra model requests run; read-only subagents receive only their
+supplied prompts and explicitly approved workspace text files, with no other
+workspace or tool access.
 `/watch <file>` polls a workspace file for changes until
 `/unwatch` is entered. `/worktrees` lists Git worktrees; `/worktree add <name>`
 proposes a detached worktree under `.agent-worktrees/<name>` and requires
