@@ -7,7 +7,8 @@ It has no login or account flow; configure the API key, base URL, and model in
 
 ```sh
 cd development
-cargo run
+cargo run                              # interactive terminal UI
+cargo run -- exec "Explain this Rust error"  # headless CLI
 ```
 
 See [`development/README.md`](development/README.md) for setup, usage, and the

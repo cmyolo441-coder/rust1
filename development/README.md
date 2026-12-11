@@ -21,16 +21,19 @@ be the API base URL (usually ending in `/v1`), not the full
 ## Run
 
 ```sh
-cargo run
+cargo run                  # interactive terminal UI
+cargo run -- exec "Explain this Rust error"
 ```
 
-Use `cargo run -- --config /path/to/config.toml` to load a different config.
-Inside the app, type a message and press Enter. `/help`, `/clear`, and `/quit`
-are local commands. The app does not execute model-proposed shell commands or
-edit files in this first milestone.
+Use `cargo run -- --config /path/to/config.toml` to load a different config
+(for `exec`, place `--config` before `exec`). Inside the app, type a message
+and press Enter. Responses stream into the
+transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`, and
+`/quit` are local commands. The app does not execute model-proposed shell
+commands or edit files in this milestone.
 
 ## Scope
 
-This is the initial Rust-only foundation: config loading, terminal interface,
-and compatible model API calls. Streaming, file tools, approvals, and session
-persistence are not implemented yet.
+This is an early Rust-only foundation: config loading, terminal interface,
+streaming compatible-model API calls, and basic local commands. File tools,
+approvals, and session persistence are not implemented yet.
