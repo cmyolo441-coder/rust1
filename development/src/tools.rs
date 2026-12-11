@@ -3,10 +3,14 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    process::{Command, Stdio},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const MAX_FILE_BYTES: u64 = 32 * 1024;
@@ -17,7 +21,9 @@ const MAX_SEARCH_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 100;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 10_000;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_COMMAND_RUNTIME: Duration = Duration::from_secs(30);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
 static CODE_RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -269,6 +275,7 @@ pub fn validate_workspace_command(program: &str, args: &[String]) -> anyhow::Res
     if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
         bail!("Bubblewrap (bwrap) is required for sandboxed command execution");
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Ok(())
 }
 
@@ -469,7 +476,7 @@ fn run_linux_sandboxed_command(
             "true",
             "--setenv",
             "PATH",
-            "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+            "/tmp/cargo/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
             "--setenv",
             "GIT_OPTIONAL_LOCKS",
             "0",
@@ -491,6 +498,7 @@ fn run_linux_sandboxed_command(
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
     if let Some(cargo_home) = cargo_home {
+        bind_optional_read_only(&mut command, &cargo_home.join("bin"), "/tmp/cargo/bin");
         for cache in ["registry", "git"] {
             bind_optional_read_only(
                 &mut command,
@@ -694,6 +702,7 @@ fn macos_command_path(cargo_home: Option<&Path>) -> String {
     paths.join(":")
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
     #[cfg(unix)]
     {
@@ -884,6 +893,7 @@ fn bind_optional_read_only(command: &mut Command, source: &Path, destination: &s
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_limited_output(mut reader: impl Read) -> std::io::Result<String> {
     let mut bytes = Vec::with_capacity(MAX_COMMAND_OUTPUT_BYTES);
     let mut buffer = [0; 4096];
@@ -1130,10 +1140,17 @@ mod tests {
         let git_dir = parent.path().join(".git");
         fs::create_dir(&workspace).expect("create workspace");
         fs::create_dir(&git_dir).expect("create git metadata");
+        let canonical_parent = fs::canonicalize(parent.path()).expect("resolve temporary root");
+        let canonical_workspace = fs::canonicalize(&workspace).expect("resolve workspace");
 
-        let profile =
-            build_macos_sandbox_profile(&workspace, Some(parent.path()), Some("topic"), None, None)
-                .expect("build sandbox profile");
+        let profile = build_macos_sandbox_profile(
+            &canonical_workspace,
+            Some(&canonical_parent),
+            Some("topic"),
+            None,
+            None,
+        )
+        .expect("build sandbox profile");
 
         assert!(profile.contains("(deny default)"));
         assert!(profile.contains("(deny network*)"));
