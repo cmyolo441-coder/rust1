@@ -118,7 +118,7 @@ pub async fn stream(
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Only request file deletion when the user explicitly asks for it. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
@@ -307,6 +307,21 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             kind: "function",
             function: FunctionDefinition {
+                name: "delete_file",
+                description: "Request deletion of one regular file inside the current workspace. The user must approve before it is deleted; directories and symlinks are not allowed.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative file path." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
                 name: "list_files",
                 description: "Request permission to list files inside the current workspace.",
                 parameters: serde_json::json!({
@@ -356,7 +371,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
             kind: "function",
             function: FunctionDefinition {
                 name: "run_command",
-                description: "Propose a policy-allowed development command, including a detached Git worktree only under .agent-worktrees. It runs only after user approval in a network-isolated sandbox.",
+                description: "Propose a policy-allowed development command, including managed Git worktree add/remove only under .agent-worktrees. It runs only after user approval in a network-isolated sandbox.",
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {

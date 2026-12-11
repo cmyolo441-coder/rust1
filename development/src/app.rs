@@ -28,6 +28,7 @@ enum ApprovedOperation {
     ListFiles(String),
     SearchFiles { path: String, query: String },
     WriteFile(String),
+    DeleteFile,
     RunCommand { program: String, args: Vec<String> },
     RunRust(String),
 }
@@ -71,6 +72,9 @@ impl PendingApproval {
             }
             ApprovedOperation::WriteFile(content) => {
                 format!("Proposed replacement for {}\n\n{}", self.path, content)
+            }
+            ApprovedOperation::DeleteFile => {
+                format!("Delete this workspace file permanently?\n{}", self.path)
             }
             ApprovedOperation::RunCommand { program, args } => {
                 format!(
@@ -138,6 +142,11 @@ struct ReadFileArguments {
 struct WriteFileArguments {
     path: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct DeleteFileArguments {
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +370,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /sessions; /session save|load <name>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /sessions; /session save|load <name>; /read <path>; /write <path>; /delete <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
                             }
                             "/sessions" => match crate::sessions::list(&std::env::current_dir()?) {
                                 Ok(sessions) if sessions.is_empty() => {
@@ -633,6 +642,27 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                     }
                                 }
                             }
+                            _ if prompt.starts_with("/delete ") => {
+                                let path = prompt["/delete ".len()..].trim();
+                                match crate::tools::validate_delete_target(
+                                    &std::env::current_dir()?,
+                                    path,
+                                ) {
+                                    Ok(_) => {
+                                        pending_approval = Some(PendingApproval {
+                                            tool_call_id: None,
+                                            path: path.to_owned(),
+                                            operation: ApprovedOperation::DeleteFile,
+                                        });
+                                        ui.status = format!(
+                                            "Pending deletion of {path}. Type /approve or /deny."
+                                        );
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Invalid delete target: {error:#}");
+                                    }
+                                }
+                            }
                             "/model" => {
                                 ui.status = format!("Current model: {}", config.model);
                             }
@@ -782,6 +812,33 @@ fn prepare_next_approval(
                     Err(error) => messages.push(ChatMessage::tool_result(
                         call.id,
                         format!("File write proposal rejected: {error:#}"),
+                    )),
+                }
+            }
+            "delete_file" => {
+                let arguments: DeleteFileArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid delete_file arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                match crate::tools::validate_delete_target(workspace, &arguments.path) {
+                    Ok(_) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: arguments.path,
+                            operation: ApprovedOperation::DeleteFile,
+                        });
+                        ui.status = "Model requests deleting a workspace file. Review the path, then /approve or /deny.".to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("File deletion request rejected: {error:#}"),
                     )),
                 }
             }
@@ -1022,6 +1079,8 @@ fn approve_pending_action(
             crate::tools::write_text_file(&workspace, &approval.path, &content)
                 .map(|path| format!("File saved: {}", path.display()))
         }
+        ApprovedOperation::DeleteFile => crate::tools::delete_file(&workspace, &approval.path)
+            .map(|path| format!("File deleted: {}", path.display())),
         ApprovedOperation::RunCommand { .. } => {
             unreachable!("run commands are handled asynchronously above")
         }
@@ -1198,6 +1257,39 @@ mod tests {
         assert!(pending.is_none());
         assert_eq!(messages[0].role, "tool");
         assert!(messages[0].content.contains("outside"));
+    }
+
+    #[test]
+    fn model_file_delete_waits_for_explicit_approval() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let target = workspace.path().join("remove.txt");
+        fs::write(&target, "keep until approved").expect("write fixture");
+        let call = ToolCall {
+            id: "call_delete".to_owned(),
+            name: "delete_file".to_owned(),
+            arguments: r#"{"path":"remove.txt"}"#.to_owned(),
+        };
+        let mut queued = VecDeque::from([call]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            !prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("valid deletion request")
+        );
+        assert!(target.exists(), "file must remain until user approval");
+        assert!(matches!(
+            pending.as_ref().map(|approval| &approval.operation),
+            Some(ApprovedOperation::DeleteFile)
+        ));
+        assert!(ui.status.contains("/approve or /deny"));
     }
 
     #[test]

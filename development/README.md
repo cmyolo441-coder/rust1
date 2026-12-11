@@ -55,11 +55,14 @@ context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
 type `/approve` to save or `/deny` to discard. Writes are capped at 64 KiB,
 performed atomically, and cannot target paths outside the working directory
-or overwrite symlinks. Workspace listing and literal text search skip
+or overwrite symlinks. `/delete <relative-path>` requests approval before
+removing one regular workspace file; directories and symlinks are refused.
+Workspace listing and literal text search skip
 symlinks, `.git`, `target`, `node_modules`, and `.venv`, and have bounded
-output. The model may request `read_file`, `list_files`, or `search_files`,
-propose `apply_patch` or `propose_file_write`, request `run_command`, or
-propose `run_rust`; each request pauses for explicit approval. Patches are
+output. The model may request `read_file`, `delete_file`, `list_files`, or
+`search_files`, propose `apply_patch` or `propose_file_write`, request
+`run_command`, or propose `run_rust`; each request pauses for explicit approval.
+Patches are
 unique exact-text replacements, shown as a complete proposed file before
 saving.
 

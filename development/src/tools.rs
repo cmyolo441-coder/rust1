@@ -88,6 +88,29 @@ pub fn validate_write_target(workspace: &Path, requested_path: &str) -> anyhow::
     Ok(destination)
 }
 
+pub fn validate_delete_target(workspace: &Path, requested_path: &str) -> anyhow::Result<PathBuf> {
+    let target = validate_write_target(workspace, requested_path)?;
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing to delete a symbolic link");
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            bail!("only regular files can be deleted");
+        }
+        Ok(_) => Ok(target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(error).context("file to delete does not exist")
+        }
+        Err(error) => Err(error).context("Could not inspect file to delete"),
+    }
+}
+
+pub fn delete_file(workspace: &Path, requested_path: &str) -> anyhow::Result<PathBuf> {
+    let target = validate_delete_target(workspace, requested_path)?;
+    fs::remove_file(&target).context("Could not delete workspace file")?;
+    Ok(target)
+}
+
 pub fn write_text_file(
     workspace: &Path,
     requested_path: &str,
@@ -1372,6 +1395,21 @@ mod tests {
     }
 
     #[test]
+    fn deletes_only_existing_regular_files_inside_the_workspace() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        fs::write(workspace.path().join("remove.txt"), "contents").expect("write fixture");
+        fs::create_dir(workspace.path().join("directory")).expect("create directory fixture");
+
+        assert!(validate_delete_target(workspace.path(), "../outside.txt").is_err());
+        assert!(validate_delete_target(workspace.path(), "directory").is_err());
+        assert!(validate_delete_target(workspace.path(), "missing.txt").is_err());
+
+        let deleted = delete_file(workspace.path(), "remove.txt").expect("delete file");
+        assert_eq!(deleted, workspace.path().join("remove.txt"));
+        assert!(!deleted.exists());
+    }
+
+    #[test]
     fn lists_and_searches_workspace_files_with_bounds() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         fs::create_dir(workspace.path().join("src")).expect("create source directory");
@@ -1711,5 +1749,7 @@ mod tests {
         symlink(outside.path(), workspace.path().join("outside-link")).expect("create symlink");
 
         assert!(write_text_file(workspace.path(), "outside-link", "no").is_err());
+        assert!(delete_file(workspace.path(), "outside-link").is_err());
+        assert!(outside.path().exists());
     }
 }
