@@ -1,7 +1,0 @@
-# Copy this file to config.toml and fill in your provider details.
-api_key = "replace-with-your-api-key"
-base_url = "https://openrouter.ai/api/v1"
-model = "meta/muse-ember-1.1:free"
-api_mode = "responses"
-# Optional: none, minimal, low, medium, high, or xhigh. Omit to leave unset.
-# reasoning_effort = "medium"
