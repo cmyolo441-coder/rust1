@@ -36,7 +36,11 @@ and press Enter. Responses stream into the
 transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`,
 `/files [path]`, `/search <text>`, and `/quit` are local commands. The
 equivalent `files` and `search` CLI subcommands do not require API
-configuration. `/watch <file>` polls a workspace file for changes until
+configuration. Type `/` to open the filtered slash-command picker; use Up/Down
+or PageUp/PageDown to select, Enter to run or complete a command, Tab to insert
+the selected command, and Esc to dismiss the picker without losing the draft.
+PageUp/PageDown continue to scroll the transcript when the picker is closed.
+`/watch <file>` polls a workspace file for changes until
 `/unwatch` is entered. `/worktrees` lists Git worktrees; `/worktree add <name>`
 proposes a detached worktree under `.agent-worktrees/<name>` and requires
 `/approve`. `/worktree switch <name>` changes the active workspace to a

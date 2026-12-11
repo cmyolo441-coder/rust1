@@ -14,7 +14,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
     io::{self, Stdout},
@@ -29,12 +29,153 @@ pub struct UiState {
     pub cursor: usize,
     pub status: String,
     pub scroll: u16,
+    slash_selection: usize,
+    slash_popup_dismissed: bool,
 }
 
 pub enum UiAction {
     Submit(String),
     Quit,
 }
+
+struct SlashCommand {
+    name: &'static str,
+    description: &'static str,
+    requires_argument: bool,
+}
+
+const SLASH_COMMANDS: &[SlashCommand] = &[
+    SlashCommand {
+        name: "help",
+        description: "Show command help",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "files",
+        description: "List workspace files",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "search",
+        description: "Search workspace text",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "watch",
+        description: "Watch a workspace file",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "unwatch",
+        description: "Stop watching a file",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "worktrees",
+        description: "List managed Git worktrees",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "worktree",
+        description: "Manage or switch worktrees",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "worktree add",
+        description: "Propose a managed worktree",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "worktree remove",
+        description: "Propose removing a managed worktree",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "worktree switch",
+        description: "Switch to a managed worktree",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "worktree return",
+        description: "Return to the original workspace",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "sessions",
+        description: "List saved sessions",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "session",
+        description: "Save or load a session",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "session save",
+        description: "Save the current conversation",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "session load",
+        description: "Load a saved conversation",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "read",
+        description: "Read a workspace file",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "write",
+        description: "Propose a file replacement",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "delete",
+        description: "Request file deletion",
+        requires_argument: true,
+    },
+    SlashCommand {
+        name: "approve",
+        description: "Approve the pending action",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "deny",
+        description: "Deny the pending action",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "cancel",
+        description: "Cancel the pending action",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "model",
+        description: "Show or change the model",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "status",
+        description: "Show agent status",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "clear",
+        description: "Clear the conversation",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "quit",
+        description: "Exit the terminal assistant",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "exit",
+        description: "Exit the terminal assistant",
+        requires_argument: false,
+    },
+];
 
 pub fn with_terminal<T>(
     run: impl FnOnce(&mut Terminal<CrosstermBackend<Stdout>>) -> anyhow::Result<T>,
@@ -140,6 +281,57 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, state: &UiState, request_in_flight: 
         Paragraph::new(status).style(Style::default().fg(Color::Yellow)),
         chunks[3],
     );
+
+    let suggestions = slash_suggestions(state);
+    if !suggestions.is_empty() {
+        let available_height = chunks[2].y.saturating_sub(chunks[0].y + chunks[0].height);
+        let rows = suggestions
+            .len()
+            .min(7)
+            .min(available_height.saturating_sub(2) as usize);
+        if rows > 0 {
+            let popup_height = rows as u16 + 2;
+            let popup_area = ratatui::layout::Rect {
+                x: chunks[2].x,
+                y: chunks[2].y - popup_height,
+                width: chunks[2].width,
+                height: popup_height,
+            };
+            let selected = state.slash_selection.min(suggestions.len() - 1);
+            let first = selected
+                .saturating_add(1)
+                .saturating_sub(rows)
+                .min(selected);
+            let items = suggestions[first..(first + rows)]
+                .iter()
+                .map(|command| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("/{}", command.name),
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(format!("  {}", command.description)),
+                    ]))
+                })
+                .collect::<Vec<_>>();
+            let mut list_state = ListState::default();
+            list_state.select(Some(selected - first));
+            let popup = List::new(items)
+                .block(Block::default().borders(Borders::ALL).title(
+                    " Commands · ↑/↓ PgUp/PgDn · Enter select/run · Tab complete · Esc close ",
+                ))
+                .highlight_style(
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("› ");
+            frame.render_widget(Clear, popup_area);
+            frame.render_stateful_widget(popup, popup_area, &mut list_state);
+        }
+    }
 }
 
 pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
@@ -158,6 +350,10 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
     if key.kind != KeyEventKind::Press {
         return Ok(None);
     }
+    handle_key(state, key)
+}
+
+fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Option<UiAction>> {
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
         return Ok(Some(UiAction::Quit));
     }
@@ -167,8 +363,12 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
     }
     match key.code {
         KeyCode::Enter => {
+            if let Some(command) = selected_slash_suggestion(state) {
+                return accept_slash_command(state, command);
+            }
             let input = std::mem::take(&mut state.input);
             state.cursor = 0;
+            state.slash_selection = 0;
             Ok(Some(UiAction::Submit(input)))
         }
         KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -184,6 +384,8 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
                     .unwrap_or(0);
                 state.input.drain(previous..state.cursor);
                 state.cursor = previous;
+                state.slash_selection = 0;
+                state.slash_popup_dismissed = false;
             }
             Ok(None)
         }
@@ -192,6 +394,8 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
                 state
                     .input
                     .drain(state.cursor..state.cursor + character.len_utf8());
+                state.slash_selection = 0;
+                state.slash_popup_dismissed = false;
             }
             Ok(None)
         }
@@ -226,16 +430,50 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
             Ok(None)
         }
         KeyCode::Esc => {
-            state.input.clear();
-            state.cursor = 0;
+            if !slash_suggestions(state).is_empty() {
+                state.slash_popup_dismissed = true;
+            } else {
+                state.input.clear();
+                state.cursor = 0;
+                state.slash_selection = 0;
+                state.slash_popup_dismissed = false;
+            }
+            Ok(None)
+        }
+        KeyCode::Up if !slash_suggestions(state).is_empty() => {
+            let count = slash_suggestions(state).len();
+            state.slash_selection = if state.slash_selection == 0 {
+                count - 1
+            } else {
+                state.slash_selection - 1
+            };
+            Ok(None)
+        }
+        KeyCode::Down if !slash_suggestions(state).is_empty() => {
+            let count = slash_suggestions(state).len();
+            state.slash_selection = (state.slash_selection + 1) % count;
+            Ok(None)
+        }
+        KeyCode::Tab if selected_slash_suggestion(state).is_some() => {
+            let command = selected_slash_suggestion(state).expect("selection checked");
+            complete_slash_command(state, command);
             Ok(None)
         }
         KeyCode::PageUp => {
-            state.scroll = state.scroll.saturating_add(5);
+            if !slash_suggestions(state).is_empty() {
+                state.slash_selection = state.slash_selection.saturating_sub(5);
+            } else {
+                state.scroll = state.scroll.saturating_add(5);
+            }
             Ok(None)
         }
         KeyCode::PageDown => {
-            state.scroll = state.scroll.saturating_sub(5);
+            if !slash_suggestions(state).is_empty() {
+                state.slash_selection = (state.slash_selection + 5)
+                    .min(slash_suggestions(state).len().saturating_sub(1));
+            } else {
+                state.scroll = state.scroll.saturating_sub(5);
+            }
             Ok(None)
         }
         _ => Ok(None),
@@ -245,6 +483,88 @@ pub fn poll_action(state: &mut UiState) -> anyhow::Result<Option<UiAction>> {
 fn insert_text(state: &mut UiState, text: &str) {
     state.input.insert_str(state.cursor, text);
     state.cursor += text.len();
+    state.slash_selection = 0;
+    state.slash_popup_dismissed = false;
+}
+
+fn slash_suggestions(state: &UiState) -> Vec<&'static SlashCommand> {
+    if state.slash_popup_dismissed
+        || state.cursor == 0
+        || state
+            .input
+            .get(..state.cursor)
+            .is_none_or(|prefix| !prefix.starts_with('/'))
+    {
+        return Vec::new();
+    }
+    let Some(command_prefix) = state.input.strip_prefix('/') else {
+        return Vec::new();
+    };
+    let command_prefix = command_prefix.to_lowercase();
+    if let Some((root, subcommand_prefix)) = command_prefix.split_once(char::is_whitespace) {
+        if subcommand_prefix.contains(char::is_whitespace)
+            || !matches!(root, "session" | "worktree")
+        {
+            return Vec::new();
+        }
+        let nested_prefix = format!("{root} ");
+        SLASH_COMMANDS
+            .iter()
+            .filter(|command| {
+                command
+                    .name
+                    .strip_prefix(&nested_prefix)
+                    .is_some_and(|name| name.starts_with(subcommand_prefix))
+            })
+            .collect()
+    } else {
+        SLASH_COMMANDS
+            .iter()
+            .filter(|command| command.name.starts_with(&command_prefix))
+            .collect()
+    }
+}
+
+fn selected_slash_suggestion(state: &UiState) -> Option<&'static SlashCommand> {
+    let suggestions = slash_suggestions(state);
+    suggestions
+        .get(
+            state
+                .slash_selection
+                .min(suggestions.len().saturating_sub(1)),
+        )
+        .copied()
+}
+
+fn complete_slash_command(state: &mut UiState, command: &SlashCommand) {
+    state.input = format!(
+        "/{}{}",
+        command.name,
+        if command.requires_argument { " " } else { "" }
+    );
+    state.cursor = state.input.len();
+    state.slash_selection = 0;
+    state.slash_popup_dismissed = false;
+}
+
+fn accept_slash_command(
+    state: &mut UiState,
+    command: &SlashCommand,
+) -> anyhow::Result<Option<UiAction>> {
+    let typed_command = state.input.trim_end();
+    if command.requires_argument && typed_command == format!("/{}", command.name) {
+        complete_slash_command(state, command);
+        return Ok(None);
+    }
+    if command.requires_argument {
+        complete_slash_command(state, command);
+        return Ok(None);
+    }
+    state.input.clear();
+    state.cursor = 0;
+    state.slash_selection = 0;
+    state.slash_popup_dismissed = false;
+    Ok(Some(UiAction::Submit(format!("/{}", command.name))))
 }
 
 fn wrapped_line_count(text: &Text<'_>, width: u16) -> usize {
@@ -290,5 +610,156 @@ mod tests {
     fn transcript_wrap_counts_wide_characters() {
         let text = Text::from("a界b");
         assert_eq!(wrapped_line_count(&text, 2), 2);
+    }
+
+    #[test]
+    fn slash_popup_filters_commands_and_tracks_keyboard_selection() {
+        let mut state = UiState {
+            input: "/".to_owned(),
+            cursor: 1,
+            ..UiState::default()
+        };
+        let suggestions = slash_suggestions(&state);
+        assert!(suggestions.len() > 7);
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .expect("move selection");
+        assert_eq!(state.slash_selection, 1);
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+        )
+        .expect("page selection down");
+        assert_eq!(state.slash_selection, 6);
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        )
+        .expect("page selection up");
+        assert_eq!(state.slash_selection, 1);
+    }
+
+    #[test]
+    fn slash_popup_offers_contextual_subcommands() {
+        let state = UiState {
+            input: "/session ".to_owned(),
+            cursor: 9,
+            ..UiState::default()
+        };
+        assert_eq!(
+            slash_suggestions(&state)
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>(),
+            ["session save", "session load"]
+        );
+
+        let state = UiState {
+            input: "/worktree r".to_owned(),
+            cursor: 11,
+            ..UiState::default()
+        };
+        assert_eq!(
+            slash_suggestions(&state)
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>(),
+            ["worktree remove", "worktree return"]
+        );
+    }
+
+    #[test]
+    fn slash_popup_tab_completes_and_enter_dispatches_selected_command() {
+        let mut state = UiState {
+            input: "/hel".to_owned(),
+            cursor: 4,
+            ..UiState::default()
+        };
+
+        assert!(
+            handle_key(
+                &mut state,
+                event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            )
+            .expect("complete command")
+            .is_none()
+        );
+        assert_eq!(state.input, "/help");
+
+        assert!(matches!(
+            handle_key(
+                &mut state,
+                event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .expect("dispatch command"),
+            Some(UiAction::Submit(input)) if input == "/help"
+        ));
+    }
+
+    #[test]
+    fn slash_popup_enter_completes_commands_that_need_arguments() {
+        let mut state = UiState {
+            input: "/sea".to_owned(),
+            cursor: 4,
+            ..UiState::default()
+        };
+
+        assert!(
+            handle_key(
+                &mut state,
+                event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .expect("complete command")
+            .is_none()
+        );
+        assert_eq!(state.input, "/search ");
+        assert!(slash_suggestions(&state).is_empty());
+    }
+
+    #[test]
+    fn escape_dismisses_slash_popup_without_losing_draft() {
+        let mut state = UiState {
+            input: "/he".to_owned(),
+            cursor: 3,
+            ..UiState::default()
+        };
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        )
+        .expect("dismiss popup");
+        assert_eq!(state.input, "/he");
+        assert!(slash_suggestions(&state).is_empty());
+    }
+
+    #[test]
+    fn slash_popup_renders_matching_commands() {
+        let state = UiState {
+            input: "/he".to_owned(),
+            cursor: 3,
+            ..UiState::default()
+        };
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("initialize test terminal");
+
+        terminal
+            .draw(|frame| draw(frame, &state, false, "test-model"))
+            .expect("render command popup");
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("/help"));
+        assert!(rendered.contains("Show command help"));
+        assert!(!rendered.contains("/files"));
     }
 }
