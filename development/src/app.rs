@@ -361,7 +361,59 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /sessions; /session save|load <name>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                            }
+                            "/sessions" => match crate::sessions::list(&std::env::current_dir()?) {
+                                Ok(sessions) if sessions.is_empty() => {
+                                    ui.status = "No saved conversation sessions.".to_owned();
+                                }
+                                Ok(sessions) => {
+                                    messages.push(ChatMessage::new(
+                                        "workspace",
+                                        format!("Saved sessions:\n{}", sessions.join("\n")),
+                                    ));
+                                    ui.status = format!("Found {} saved sessions.", sessions.len());
+                                }
+                                Err(error) => {
+                                    ui.status = format!("Could not list sessions: {error:#}");
+                                }
+                            },
+                            _ if prompt.starts_with("/session save ") => {
+                                let name = prompt["/session save ".len()..].trim();
+                                match crate::sessions::save(
+                                    &std::env::current_dir()?,
+                                    name,
+                                    &messages,
+                                ) {
+                                    Ok(path) => {
+                                        ui.status = format!(
+                                            "Saved conversation to {}.",
+                                            path.strip_prefix(std::env::current_dir()?)
+                                                .unwrap_or(&path)
+                                                .display()
+                                        );
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not save session: {error:#}");
+                                    }
+                                }
+                            }
+                            _ if prompt.starts_with("/session load ") => {
+                                let name = prompt["/session load ".len()..].trim();
+                                match crate::sessions::load(&std::env::current_dir()?, name) {
+                                    Ok(loaded) => {
+                                        messages = loaded;
+                                        ui.status = format!("Loaded conversation session {name}.");
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not load session: {error:#}");
+                                    }
+                                }
+                            }
+                            "/session" => {
+                                ui.status =
+                                    "Usage: /sessions; /session save <name>; /session load <name>"
+                                        .to_owned();
                             }
                             "/files" => {
                                 match crate::tools::list_files(&std::env::current_dir()?, ".") {

@@ -1275,7 +1275,10 @@ fn collect_files(
             continue;
         }
         if file_type.is_dir() {
-            if matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".venv") {
+            if matches!(
+                name.as_ref(),
+                ".git" | ".agent-sessions" | "target" | "node_modules" | ".venv"
+            ) {
                 continue;
             }
             collect_files(&entry.path(), files, visited, depth + 1)?;
@@ -1373,6 +1376,8 @@ mod tests {
         let workspace = tempfile::tempdir().expect("temporary workspace");
         fs::create_dir(workspace.path().join("src")).expect("create source directory");
         fs::create_dir(workspace.path().join("target")).expect("create target directory");
+        fs::create_dir(workspace.path().join(".agent-sessions"))
+            .expect("create saved session directory");
         fs::write(workspace.path().join("src/main.rs"), "fn main() {}\n")
             .expect("write source fixture");
         fs::write(
@@ -1380,13 +1385,24 @@ mod tests {
             "fn main() {}\n",
         )
         .expect("write generated fixture");
+        fs::write(
+            workspace.path().join(".agent-sessions/private.json"),
+            "conversation data",
+        )
+        .expect("write saved session fixture");
 
         let files = list_files(workspace.path(), ".").expect("list files");
         assert!(files.contains("src/main.rs"));
         assert!(!files.contains("target/generated.rs"));
+        assert!(!files.contains(".agent-sessions"));
         let matches =
             search_files(workspace.path(), "src", "fn main").expect("search source directory");
         assert!(matches.contains("src/main.rs:1: fn main() {}"));
+        assert!(
+            !search_files(workspace.path(), ".", "conversation data")
+                .expect("search should skip saved session")
+                .contains("private.json")
+        );
         assert!(
             search_files(workspace.path(), ".", "not present")
                 .expect("empty search result")
