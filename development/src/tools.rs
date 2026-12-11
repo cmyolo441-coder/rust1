@@ -673,6 +673,11 @@ fn macos_command_path(cargo_home: Option<&Path>) -> String {
 }
 
 fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -694,6 +699,8 @@ fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
+                #[cfg(unix)]
+                let _ = terminate_process_group(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_reader.join();
@@ -702,6 +709,9 @@ fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
             }
         }
         if started.elapsed() >= MAX_COMMAND_RUNTIME {
+            #[cfg(unix)]
+            terminate_process_group(child.id())?;
+            #[cfg(not(unix))]
             child
                 .kill()
                 .context("Could not stop timed-out sandbox process")?;
@@ -713,6 +723,8 @@ fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
         thread::sleep(Duration::from_millis(20));
     };
 
+    #[cfg(unix)]
+    terminate_process_group(child.id())?;
     let stdout = stdout_reader
         .join()
         .map_err(|_| anyhow::anyhow!("Sandbox stdout reader panicked"))??;
@@ -725,6 +737,22 @@ fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
         stdout,
         stderr
     ))
+}
+
+#[cfg(unix)]
+fn terminate_process_group(child_id: u32) -> anyhow::Result<()> {
+    let process_group = libc::pid_t::try_from(child_id).context("Invalid sandbox process ID")?;
+    // The sandbox process is made the leader of its own process group before spawn.
+    let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error).context("Could not stop sandbox process group")
+    }
 }
 
 fn requested_worktree_name<'a>(program: &str, args: &'a [String]) -> Option<&'a str> {
@@ -1141,6 +1169,31 @@ mod tests {
                 .count(),
             0,
             "temporary source and binary should be removed"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stops_background_children_when_sandboxed_program_exits() {
+        if (!Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file())
+            || Command::new("rustc").arg("--version").output().is_err()
+            || Command::new("sleep").arg("1").output().is_err()
+        {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let started = Instant::now();
+
+        let output = run_rust_code(
+            workspace.path(),
+            "fn main() { std::process::Command::new(\"sleep\").arg(\"8\").spawn().unwrap(); }",
+        )
+        .expect("run source that starts a background child");
+
+        assert!(output.contains("Exit status: 0"), "{output}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "sandbox waited for a background child instead of stopping it"
         );
     }
 

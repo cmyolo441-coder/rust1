@@ -60,7 +60,8 @@ read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
 require approval, and are isolated with Linux Bubblewrap or the macOS
 Seatbelt `sandbox-exec` profile: network is disabled, writes are restricted to
 the workspace (and Git metadata only for an approved worktree creation),
-execution is limited to 30 seconds, and output is capped. Windows command
+execution is limited to 30 seconds, output is capped, and child processes are
+in the sandbox process group are stopped when the command exits. Windows command
 execution currently fails closed until a native sandbox backend is available.
 `run_rust` compiles a proposed Rust program with `rustc` and executes it in
 the same sandbox; temporary source and executable files are removed after the
