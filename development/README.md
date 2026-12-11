@@ -35,11 +35,13 @@ context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
 type `/approve` to save or `/deny` to discard. Writes are capped at 64 KiB,
 performed atomically, and cannot target paths outside the working directory
-or overwrite symlinks. The app does not execute model-proposed shell commands.
+or overwrite symlinks. The model may request `read_file` or propose
+`propose_file_write`; both pause for explicit approval. It has no shell or
+network tools.
 
 ## Scope
 
 This is an early Rust-only foundation: config loading, terminal interface,
 streaming compatible-model API calls, basic local commands, bounded file
-reading, and user-approved atomic file replacement. Shell tools, automatic
-model tool calls, sandboxing, and session persistence are not implemented yet.
+reading, and user-approved atomic file replacement. Shell tools, sandboxing,
+MCP/ACP, skills/hooks, and session persistence are not implemented yet.

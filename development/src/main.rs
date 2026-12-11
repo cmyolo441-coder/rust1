@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
                     &config,
                     &[provider::ChatMessage::new("user", prompt)],
                     delta_tx,
+                    false,
                 )
                 .await
             });

@@ -3,12 +3,17 @@ use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ChatToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
@@ -16,8 +21,68 @@ impl ChatMessage {
         Self {
             role: role.into(),
             content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
         }
     }
+
+    pub fn assistant_tool_calls(tool_calls: Vec<ToolCall>) -> Self {
+        Self {
+            role: "assistant".to_owned(),
+            content: String::new(),
+            tool_calls: Some(
+                tool_calls
+                    .into_iter()
+                    .map(|call| ChatToolCall {
+                        id: call.id,
+                        kind: "function".to_owned(),
+                        function: ChatFunction {
+                            name: call.name,
+                            arguments: call.arguments,
+                        },
+                    })
+                    .collect(),
+            ),
+            tool_call_id: None,
+        }
+    }
+
+    pub fn tool_result(id: String, content: String) -> Self {
+        Self {
+            role: "tool".to_owned(),
+            content,
+            tool_calls: None,
+            tool_call_id: Some(id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ChatFunction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChatFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Default)]
+struct PartialToolCall {
+    id: String,
+    name: String,
+    arguments: String,
 }
 
 #[derive(Serialize)]
@@ -25,6 +90,22 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage>,
     stream: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<ToolDefinition>,
+}
+
+#[derive(Serialize)]
+struct ToolDefinition {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: FunctionDefinition,
+}
+
+#[derive(Serialize)]
+struct FunctionDefinition {
+    name: &'static str,
+    description: &'static str,
+    parameters: serde_json::Value,
 }
 
 pub async fn stream(
@@ -32,11 +113,12 @@ pub async fn stream(
     config: &AppConfig,
     messages: &[ChatMessage],
     delta_tx: UnboundedSender<String>,
-) -> anyhow::Result<()> {
+    tools_enabled: bool,
+) -> anyhow::Result<Vec<ToolCall>> {
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a helpful coding assistant. Explain code clearly and do not claim to have executed code or changed files.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file reads or propose file replacements using the available tools; every tool call requires user approval. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
@@ -47,6 +129,11 @@ pub async fn stream(
             model: &config.model,
             messages: request_messages,
             stream: true,
+            tools: if tools_enabled {
+                tool_definitions()
+            } else {
+                Vec::new()
+            },
         })
         .send()
         .await
@@ -64,6 +151,7 @@ pub async fn stream(
     let mut body_stream = response.bytes_stream();
     let mut pending = Vec::new();
     let mut received_text = false;
+    let mut partial_calls = BTreeMap::new();
     let mut finished = false;
     while let Some(chunk) = body_stream.next().await {
         let chunk = chunk.context("Model API stream failed")?;
@@ -73,7 +161,7 @@ pub async fn stream(
                 .trim_end_matches('\r')
                 .to_owned();
             pending.drain(..=newline);
-            if process_sse_line(&line, &delta_tx, &mut received_text)? {
+            if process_sse_line(&line, &delta_tx, &mut received_text, &mut partial_calls)? {
                 finished = true;
                 break;
             }
@@ -84,18 +172,38 @@ pub async fn stream(
     }
     if !finished && !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
-        process_sse_line(line.trim_end_matches('\r'), &delta_tx, &mut received_text)?;
+        process_sse_line(
+            line.trim_end_matches('\r'),
+            &delta_tx,
+            &mut received_text,
+            &mut partial_calls,
+        )?;
     }
-    if !received_text {
+    let tool_calls = partial_calls
+        .into_values()
+        .map(|call| ToolCall {
+            id: call.id,
+            name: call.name,
+            arguments: call.arguments,
+        })
+        .collect::<Vec<_>>();
+    if !received_text && tool_calls.is_empty() {
         bail!("Model API returned no assistant message");
     }
-    Ok(())
+    if tool_calls
+        .iter()
+        .any(|call| call.id.is_empty() || call.name.is_empty() || call.arguments.is_empty())
+    {
+        bail!("Model API returned an incomplete tool call");
+    }
+    Ok(tool_calls)
 }
 
 fn process_sse_line(
     line: &str,
     delta_tx: &UnboundedSender<String>,
     received_text: &mut bool,
+    partial_calls: &mut BTreeMap<u64, PartialToolCall>,
 ) -> anyhow::Result<bool> {
     let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
         return Ok(false);
@@ -129,7 +237,74 @@ fn process_sse_line(
             *received_text = true;
         }
     }
+
+    if let Some(tool_calls) = event
+        .get("choices")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("delta"))
+        .and_then(|delta| delta.get("tool_calls"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for tool_call in tool_calls {
+            let index = tool_call
+                .get("index")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let partial = partial_calls.entry(index).or_default();
+            if let Some(id) = tool_call.get("id").and_then(serde_json::Value::as_str) {
+                partial.id.push_str(id);
+            }
+            if let Some(function) = tool_call.get("function") {
+                if let Some(name) = function.get("name").and_then(serde_json::Value::as_str) {
+                    partial.name.push_str(name);
+                }
+                if let Some(arguments) = function
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    partial.arguments.push_str(arguments);
+                }
+            }
+        }
+    }
     Ok(false)
+}
+
+fn tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "read_file",
+                description: "Request permission to read a UTF-8 text file inside the current workspace.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative file path." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "propose_file_write",
+                description: "Propose replacing a UTF-8 text file in the current workspace. The user must approve before it is written.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative file path." },
+                        "content": { "type": "string", "description": "Complete replacement file contents." }
+                    },
+                    "required": ["path", "content"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+    ]
 }
 
 fn response_message(body: &str) -> String {
@@ -152,6 +327,11 @@ fn response_message(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        thread,
+    };
 
     #[test]
     fn forwards_text_deltas_and_detects_stream_end() {
@@ -163,12 +343,21 @@ mod tests {
                 r#"data: {"choices":[{"delta":{"content":"hello"}}]}"#,
                 &tx,
                 &mut received_text,
+                &mut BTreeMap::new(),
             )
             .expect("valid delta")
         );
         assert_eq!(rx.try_recv().expect("delta sent"), "hello");
         assert!(received_text);
-        assert!(process_sse_line("data: [DONE]", &tx, &mut received_text).expect("end event"));
+        assert!(
+            process_sse_line(
+                "data: [DONE]",
+                &tx,
+                &mut received_text,
+                &mut BTreeMap::new(),
+            )
+            .expect("end event")
+        );
     }
 
     #[test]
@@ -178,9 +367,113 @@ mod tests {
             r#"data: {"error":{"message":"bad request"}}"#,
             &tx,
             &mut false,
+            &mut BTreeMap::new(),
         )
         .expect_err("provider error must be returned");
 
         assert!(error.to_string().contains("bad request"));
+    }
+
+    #[test]
+    fn assembles_incremental_tool_call_fields() {
+        let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let mut partial_calls = BTreeMap::new();
+        let mut received_text = false;
+        process_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            &tx,
+            &mut received_text,
+            &mut partial_calls,
+        )
+        .expect("first tool call fragment");
+        process_sse_line(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}}]}}]}"#,
+            &tx,
+            &mut received_text,
+            &mut partial_calls,
+        )
+        .expect("second tool call fragment");
+
+        let partial = partial_calls.remove(&0).expect("tool call assembled");
+        assert_eq!(partial.id, "call_1");
+        assert_eq!(partial.name, "read_file");
+        assert_eq!(partial.arguments, r#"{"path":"src/main.rs"}"#);
+    }
+
+    #[tokio::test]
+    async fn streams_from_an_openai_compatible_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
+        let address = listener.local_addr().expect("mock endpoint address");
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept model request");
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).expect("read model request");
+                assert_ne!(count, 0, "client closed before sending the request");
+                request.extend_from_slice(&buffer[..count]);
+                let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|value| value.parse::<usize>().ok())
+                    })
+                    .expect("request content length");
+                if request.len() >= header_end + 4 + content_length {
+                    break;
+                }
+            }
+            let request = String::from_utf8(request).expect("UTF-8 HTTP request");
+            let request = request.to_ascii_lowercase();
+            assert!(request.contains("authorization: bearer local-test-key"));
+            assert!(request.contains("\"name\":\"read_file\""));
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Checking \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"src/main.rs\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write mock response");
+        });
+
+        let config = AppConfig {
+            api_key: "local-test-key".to_owned(),
+            base_url: format!("http://{address}/v1"),
+            model: "test-model".to_owned(),
+        };
+        let client = Client::new();
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tool_calls = stream(
+            &client,
+            &config,
+            &[ChatMessage::new("user", "Inspect the entry point.")],
+            delta_tx,
+            true,
+        )
+        .await
+        .expect("mock model response");
+        server.join().expect("mock server completed");
+
+        assert_eq!(delta_rx.try_recv().expect("streamed text"), "Checking ");
+        assert_eq!(
+            tool_calls,
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+            }]
+        );
     }
 }
