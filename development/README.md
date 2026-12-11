@@ -29,11 +29,14 @@ Use `cargo run -- --config /path/to/config.toml` to load a different config
 (for `exec`, place `--config` before `exec`). Inside the app, type a message
 and press Enter. Responses stream into the
 transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`, and
-`/quit` are local commands. The app does not execute model-proposed shell
-commands or edit files in this milestone.
+`/quit` are local commands. `/read <relative-path>` explicitly loads a UTF-8
+file of at most 32 KiB from the process working directory into conversation
+context; it does not read outside that directory. The app does not execute
+model-proposed shell commands or edit files in this milestone.
 
 ## Scope
 
 This is an early Rust-only foundation: config loading, terminal interface,
-streaming compatible-model API calls, and basic local commands. File tools,
-approvals, and session persistence are not implemented yet.
+streaming compatible-model API calls, basic local commands, and an explicitly
+invoked bounded file reader. File edits, shell tools, approvals, and session
+persistence are not implemented yet.

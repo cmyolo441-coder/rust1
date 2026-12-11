@@ -70,7 +70,35 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             }
                             "/help" => {
                                 ui.status =
-                                    "Type a message; /model [name]; /clear; /quit".to_owned();
+                                    "Type a message; /read <path>; /model [name]; /clear; /quit"
+                                        .to_owned();
+                            }
+                            _ if prompt.starts_with("/read ") => {
+                                let path = prompt["/read ".len()..].trim();
+                                if path.is_empty() {
+                                    ui.status =
+                                        "Usage: /read <path-relative-to-working-dir>".to_owned();
+                                } else {
+                                    match crate::tools::read_text_file(
+                                        &std::env::current_dir()?,
+                                        path,
+                                    ) {
+                                        Ok(contents) => {
+                                            messages.push(ChatMessage::new(
+                                                "user",
+                                                format!(
+                                                    "File context explicitly requested by the user: {path}\n```\n{contents}\n```"
+                                                ),
+                                            ));
+                                            ui.status = format!(
+                                                "Added {path} to conversation context; ask about it next."
+                                            );
+                                        }
+                                        Err(error) => {
+                                            ui.status = format!("Could not read file: {error:#}");
+                                        }
+                                    }
+                                }
                             }
                             "/model" => {
                                 ui.status = format!("Current model: {}", config.model);

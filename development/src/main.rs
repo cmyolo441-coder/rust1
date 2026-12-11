@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod provider;
+mod tools;
 mod ui;
 
 use clap::{Parser, Subcommand};
