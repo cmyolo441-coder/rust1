@@ -118,7 +118,7 @@ pub async fn stream(
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. Never claim a file was changed until the user approved it.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
@@ -364,6 +364,21 @@ fn tool_definitions() -> Vec<ToolDefinition> {
                         "args": { "type": "array", "items": { "type": "string" }, "description": "Separate command-line arguments; shell syntax is not supported." }
                     },
                     "required": ["program", "args"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "run_rust",
+                description: "Propose compiling and running a Rust program inside the network-isolated workspace sandbox. The user must approve before execution.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "code": { "type": "string", "description": "Complete Rust program source, up to 32 KiB." }
+                    },
+                    "required": ["code"],
                     "additionalProperties": false
                 }),
             },

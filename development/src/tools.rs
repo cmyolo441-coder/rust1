@@ -4,12 +4,14 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_FILE_BYTES: u64 = 32 * 1024;
 const MAX_WRITE_BYTES: usize = 64 * 1024;
+const MAX_RUST_CODE_BYTES: usize = 32 * 1024;
 const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_SEARCH_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SEARCH_RESULTS: usize = 100;
@@ -17,6 +19,7 @@ const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_DIRECTORY_ENTRIES: usize = 10_000;
 const MAX_COMMAND_RUNTIME: Duration = Duration::from_secs(30);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
+static CODE_RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub fn read_text_file(workspace: &Path, requested_path: &str) -> anyhow::Result<String> {
     let file_path = validate_read_target(workspace, requested_path)?;
@@ -248,17 +251,96 @@ pub fn validate_workspace_command(program: &str, args: &[String]) -> anyhow::Res
             | ("cargo", ["check"])
             | ("cargo", ["test"])
             | ("cargo", ["clippy", "--all-targets", "--", "-D", "warnings"])
-    ) || requested_worktree_name(program, args).is_some();
+    ) || requested_worktree_name(program, args).is_some()
+        || is_managed_rust_compile(program, args)
+        || is_managed_rust_binary(program, args);
     if !allowed {
         bail!(
             "command is not in the workspace execution policy; allowed commands are read-only Git status/diff/log/worktree-list, detached worktree creation under .agent-worktrees, and cargo fmt --check, check, test, or clippy"
         );
     }
-    #[cfg(not(target_os = "linux"))]
-    bail!("sandboxed commands are currently supported only on Linux");
+    #[cfg(target_os = "macos")]
+    if !Path::new("/usr/bin/sandbox-exec").is_file() {
+        bail!("sandbox-exec is required for sandboxed command execution");
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    bail!("sandboxed commands are not supported on this operating system");
     #[cfg(target_os = "linux")]
     if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
         bail!("Bubblewrap (bwrap) is required for sandboxed command execution");
+    }
+    Ok(())
+}
+
+pub fn run_rust_code(workspace: &Path, code: &str) -> anyhow::Result<String> {
+    validate_rust_code(code)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let code_directory = workspace.join(".agent-code");
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("System clock is before the Unix epoch")?
+        .as_nanos();
+    let sequence = CODE_RUN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let run_id = format!("{timestamp:x}-{sequence:x}");
+    let source_name = format!("run-{run_id}.rs");
+    let binary_name = format!("run-{run_id}");
+    let source_path = code_directory.join(&source_name);
+    let binary_path = code_directory.join(&binary_name);
+    let source_arg = format!(".agent-code/{source_name}");
+    let binary_arg = format!(".agent-code/{binary_name}");
+    let compile_args = vec![
+        "--edition=2024".to_owned(),
+        source_arg,
+        "-o".to_owned(),
+        binary_arg.clone(),
+    ];
+    let run_arg = format!("./{binary_arg}");
+    validate_workspace_command("rustc", &compile_args)?;
+    validate_workspace_command(&run_arg, &[])?;
+    match fs::symlink_metadata(&code_directory) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            bail!(".agent-code must be a real directory inside the workspace")
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(&code_directory).context("Could not create code-mode directory")?;
+        }
+        Err(error) => return Err(error).context("Could not inspect code-mode directory"),
+    }
+    if !fs::canonicalize(&code_directory)
+        .context("Could not resolve code-mode directory")?
+        .starts_with(&workspace)
+    {
+        bail!("code-mode directory resolves outside the workspace");
+    }
+    let mut source = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&source_path)
+        .context("Could not create temporary Rust source")?;
+    source
+        .write_all(code.as_bytes())
+        .context("Could not write temporary Rust source")?;
+    drop(source);
+
+    let execution = (|| {
+        let compile = run_workspace_command(&workspace, "rustc", &compile_args)?;
+        if !compile.starts_with("Exit status: 0\n") {
+            return Ok(compile);
+        }
+        run_workspace_command(&workspace, &run_arg, &[])
+    })();
+
+    fs::remove_file(&source_path).context("Could not remove temporary Rust source")?;
+    if binary_path.exists() {
+        fs::remove_file(&binary_path).context("Could not remove temporary Rust executable")?;
+    }
+    execution
+}
+
+pub fn validate_rust_code(code: &str) -> anyhow::Result<()> {
+    if code.len() > MAX_RUST_CODE_BYTES {
+        bail!("Rust code is larger than 32 KiB");
     }
     Ok(())
 }
@@ -277,10 +359,14 @@ pub fn run_workspace_command(
     {
         run_linux_sandboxed_command(workspace, program, args, worktree_name)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        run_macos_sandboxed_command(workspace, program, args, worktree_name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (workspace, program, args);
-        bail!("sandboxed commands are currently supported only on Linux")
+        bail!("sandboxed commands are not supported on this operating system")
     }
 }
 
@@ -357,6 +443,9 @@ fn run_linux_sandboxed_command(
             "CARGO_HOME",
             "/tmp/cargo",
             "--setenv",
+            "CARGO_NET_OFFLINE",
+            "true",
+            "--setenv",
             "PATH",
             "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
             "--setenv",
@@ -364,6 +453,11 @@ fn run_linux_sandboxed_command(
             "0",
         ]);
     bind_optional_read_only(&mut command, Path::new("/lib64"), "/lib64");
+    bind_optional_read_only(
+        &mut command,
+        Path::new("/etc/alternatives"),
+        "/etc/alternatives",
+    );
     bind_optional_read_only(
         &mut command,
         Path::new("/usr/local/cargo"),
@@ -405,11 +499,185 @@ fn run_linux_sandboxed_command(
         command.args(args);
     }
 
+    run_bounded_command(command)
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_sandboxed_command(
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+    worktree_name: Option<&str>,
+) -> anyhow::Result<String> {
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let git_root = if program == "git" {
+        Some(find_git_root(&workspace)?)
+    } else {
+        None
+    };
+    let scratch = tempfile::tempdir_in(&workspace)
+        .context("Could not create sandbox temporary directory in workspace")?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".rustup")));
+
+    let profile = build_macos_sandbox_profile(
+        &workspace,
+        git_root.as_deref(),
+        worktree_name,
+        cargo_home.as_deref(),
+        rustup_home.as_deref(),
+    )?;
+
+    let mut profile_file =
+        tempfile::NamedTempFile::new().context("Could not create sandbox profile")?;
+    profile_file
+        .write_all(profile.as_bytes())
+        .context("Could not write sandbox profile")?;
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command
+        .arg("-f")
+        .arg(profile_file.path())
+        .arg(program)
+        .current_dir(git_root.as_deref().unwrap_or(&workspace))
+        .env_clear()
+        .env("PATH", macos_command_path(cargo_home.as_deref()))
+        .env("HOME", scratch.path())
+        .env("TMPDIR", scratch.path())
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    if let Some(cargo_home) = cargo_home {
+        command.env("CARGO_HOME", cargo_home);
+    }
+    if let Some(rustup_home) = rustup_home {
+        command.env("RUSTUP_HOME", rustup_home);
+    }
+    if let Some(name) = worktree_name {
+        command.args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+        ]);
+        command
+            .arg(workspace.join(".agent-worktrees").join(name))
+            .arg("HEAD");
+    } else {
+        command.args(args);
+    }
+    run_bounded_command(command)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sandbox_profile_path(path: &Path) -> anyhow::Result<String> {
+    let path = path
+        .to_str()
+        .context("Sandbox paths must be valid UTF-8")?
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    if path.chars().any(char::is_control) {
+        bail!("Sandbox paths cannot contain control characters");
+    }
+    Ok(format!("\"{path}\""))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_sandbox_profile(
+    workspace: &Path,
+    git_root: Option<&Path>,
+    worktree_name: Option<&str>,
+    cargo_home: Option<&Path>,
+    rustup_home: Option<&Path>,
+) -> anyhow::Result<String> {
+    let mut profile = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec)\n\
+         (allow process-fork)\n\
+         (allow sysctl-read)\n\
+         (allow file-read* (literal \"/dev/null\"))\n",
+    );
+    let mut read_paths = vec![
+        workspace.to_path_buf(),
+        PathBuf::from("/System"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/bin"),
+        PathBuf::from("/sbin"),
+        PathBuf::from("/usr/libexec"),
+        PathBuf::from("/Library/Developer/CommandLineTools"),
+        PathBuf::from("/Applications/Xcode.app"),
+        PathBuf::from("/opt/homebrew"),
+        PathBuf::from("/usr/local"),
+    ];
+    if let Some(git_root) = git_root {
+        read_paths.push(git_root.to_path_buf());
+    }
+    if let Some(cargo_home) = cargo_home {
+        read_paths.push(cargo_home.join("bin"));
+        read_paths.push(cargo_home.join("registry"));
+        read_paths.push(cargo_home.join("git"));
+    }
+    if let Some(rustup_home) = rustup_home {
+        read_paths.push(rustup_home.to_path_buf());
+    }
+    for path in &read_paths {
+        if path.exists() {
+            profile.push_str(&format!(
+                "(allow file-read* (subpath {}))\n",
+                sandbox_profile_path(path)?
+            ));
+        }
+    }
+    profile.push_str(&format!(
+        "(allow file-write* (subpath {}))\n",
+        sandbox_profile_path(workspace)?
+    ));
+    if let Some(git_root) = git_root {
+        if worktree_name.is_some() {
+            let git_dir = fs::canonicalize(git_root.join(".git"))
+                .context("Worktree creation requires an in-repository .git directory")?;
+            if !git_dir.starts_with(git_root) || !git_dir.is_dir() {
+                bail!("refusing to write Git metadata outside the repository");
+            }
+            profile.push_str(&format!(
+                "(allow file-write* (subpath {}))\n",
+                sandbox_profile_path(&git_dir)?
+            ));
+        }
+    }
+    profile.push_str("(deny network*)\n");
+    Ok(profile)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_command_path(cargo_home: Option<&Path>) -> String {
+    let mut paths = Vec::new();
+    if let Some(cargo_home) = cargo_home {
+        paths.push(cargo_home.join("bin").display().to_string());
+    }
+    paths.extend([
+        "/opt/homebrew/bin".to_owned(),
+        "/usr/local/bin".to_owned(),
+        "/usr/bin".to_owned(),
+        "/bin".to_owned(),
+        "/sbin".to_owned(),
+    ]);
+    paths.join(":")
+}
+
+fn run_bounded_command(mut command: Command) -> anyhow::Result<String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("Could not start Bubblewrap sandbox")?;
+        .context("Could not start sandboxed command")?;
     let stdout = child
         .stdout
         .take()
@@ -474,6 +742,33 @@ fn requested_worktree_name<'a>(program: &str, args: &'a [String]) -> Option<&'a 
     let name = args[5].strip_prefix(".agent-worktrees/")?;
     validate_worktree_name(name).ok()?;
     Some(name)
+}
+
+fn managed_code_name<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
+    let name = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    if name.is_empty()
+        || name.len() > 40
+        || !name
+            .chars()
+            .all(|character| character.is_ascii_hexdigit() || character == '-')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_managed_rust_compile(program: &str, args: &[String]) -> bool {
+    if program != "rustc" || args.len() != 4 || args[0] != "--edition=2024" || args[2] != "-o" {
+        return false;
+    }
+    let Some(source_id) = managed_code_name(&args[1], ".agent-code/run-", ".rs") else {
+        return false;
+    };
+    managed_code_name(&args[3], ".agent-code/run-", "") == Some(source_id)
+}
+
+fn is_managed_rust_binary(program: &str, args: &[String]) -> bool {
+    args.is_empty() && managed_code_name(program, "./.agent-code/run-", "").is_some()
 }
 
 pub fn validate_worktree_name(name: &str) -> anyhow::Result<()> {
@@ -770,6 +1065,26 @@ mod tests {
         assert!(validate_workspace_command("cargo", &["run".to_owned()]).is_err());
     }
 
+    #[test]
+    fn macos_profile_denies_network_and_limits_writes() {
+        let parent = tempfile::tempdir().expect("temporary root");
+        let workspace = parent.path().join("workspace-quoted\"");
+        let git_dir = parent.path().join(".git");
+        fs::create_dir(&workspace).expect("create workspace");
+        fs::create_dir(&git_dir).expect("create git metadata");
+
+        let profile =
+            build_macos_sandbox_profile(&workspace, Some(parent.path()), Some("topic"), None, None)
+                .expect("build sandbox profile");
+
+        assert!(profile.contains("(deny default)"));
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("workspace-quoted\\\""));
+        assert!(profile.contains("(allow file-write* (subpath"));
+        assert!(profile.contains(".git"));
+        assert!(!profile.contains("(allow file-write* (subpath \"/tmp\""));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn runs_an_allowed_git_command_in_bubblewrap() {
@@ -793,6 +1108,40 @@ mod tests {
         )
         .expect("sandboxed git status");
         assert!(output.contains("Exit status: 0"), "{output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runs_proposed_rust_in_bubblewrap_and_cleans_temporary_files() {
+        if (!Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file())
+            || Command::new("rustc").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let parent = tempfile::tempdir().expect("temporary parent");
+        let workspace = parent.path().join("workspace");
+        fs::create_dir(&workspace).expect("create workspace");
+        let outside_path = parent.path().join("outside.txt");
+        let code = format!(
+            "fn main() {{ let blocked = std::fs::write({:?}, \"escaped\").is_err(); println!(\"hello; blocked={{blocked}}\"); }}",
+            outside_path.to_string_lossy()
+        );
+
+        let output = run_rust_code(&workspace, &code).expect("run approved Rust source");
+
+        assert!(output.contains("Exit status: 0"), "{output}");
+        assert!(output.contains("hello; blocked=true"), "{output}");
+        assert!(
+            !outside_path.exists(),
+            "sandbox wrote outside the workspace"
+        );
+        assert_eq!(
+            fs::read_dir(workspace.join(".agent-code"))
+                .expect("code-mode directory")
+                .count(),
+            0,
+            "temporary source and binary should be removed"
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -46,9 +46,10 @@ performed atomically, and cannot target paths outside the working directory
 or overwrite symlinks. Workspace listing and literal text search skip
 symlinks, `.git`, `target`, `node_modules`, and `.venv`, and have bounded
 output. The model may request `read_file`, `list_files`, or `search_files`,
-propose `apply_patch` or `propose_file_write`, or request `run_command`; each
-request pauses for explicit approval. Patches are unique exact-text
-replacements, shown as a complete proposed file before saving.
+propose `apply_patch` or `propose_file_write`, request `run_command`, or
+propose `run_rust`; each request pauses for explicit approval. Patches are
+unique exact-text replacements, shown as a complete proposed file before
+saving.
 
 `run_command` is not an unrestricted shell. It accepts a small allowlist:
 read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
@@ -56,19 +57,23 @@ read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
 `git worktree add --detach .agent-worktrees/<name> HEAD`, plus
 `cargo fmt --all -- --check`, `cargo check`, `cargo test`, and
 `cargo clippy --all-targets -- -D warnings`. Commands run without a shell,
-require approval, and on Linux are isolated with Bubblewrap: network is
-disabled, the workspace is the only writable host directory, execution is
-limited to 30 seconds, and output is capped. On non-Linux platforms command
-execution fails closed until a native sandbox backend is implemented. No
-general-purpose model-directed networking, authentication, or arbitrary shell
-is provided.
+require approval, and are isolated with Linux Bubblewrap or the macOS
+Seatbelt `sandbox-exec` profile: network is disabled, writes are restricted to
+the workspace (and Git metadata only for an approved worktree creation),
+execution is limited to 30 seconds, and output is capped. Windows command
+execution currently fails closed until a native sandbox backend is available.
+`run_rust` compiles a proposed Rust program with `rustc` and executes it in
+the same sandbox; temporary source and executable files are removed after the
+run. No general-purpose model-directed networking, authentication, or
+arbitrary shell is provided.
 
 ## Scope
 
 This is an early Rust-only foundation: config loading, terminal interface,
 streaming compatible-model API calls, bounded workspace listing/search,
 user-approved exact-text patches and atomic file replacement, and an
-approval-gated allowlisted command runner with Linux Bubblewrap isolation.
-macOS Seatbelt and Windows sandbox backends, MCP/ACP, skills/hooks, provider
-harnesses, session persistence, worktree removal/switching, and broader tool
-coverage are not implemented yet.
+approval-gated allowlisted command runner and sandboxed Rust code mode.
+macOS Seatbelt isolation is included but requires validation on a macOS host.
+Windows sandboxing, MCP/ACP, skills/hooks, provider harnesses, session
+persistence, worktree removal/switching, and broader tool coverage are not
+implemented yet.

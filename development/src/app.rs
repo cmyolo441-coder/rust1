@@ -29,6 +29,7 @@ enum ApprovedOperation {
     SearchFiles { path: String, query: String },
     WriteFile(String),
     RunCommand { program: String, args: Vec<String> },
+    RunRust(String),
 }
 
 struct PendingApproval {
@@ -77,6 +78,9 @@ impl PendingApproval {
                     program,
                     args.join(" ")
                 )
+            }
+            ApprovedOperation::RunRust(code) => {
+                format!("Model requests sandboxed Rust execution:\n\n{code}")
             }
         }
     }
@@ -160,6 +164,11 @@ struct RunCommandArguments {
     args: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct RunRustArguments {
+    code: String,
+}
+
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(120))
@@ -238,10 +247,10 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 } else {
                                     messages.push(ChatMessage::new("workspace", output));
                                 }
-                                ui.status = "Sandboxed command completed.".to_owned();
+                                ui.status = "Sandboxed action completed.".to_owned();
                             }
                             Err(error) => {
-                                let message = format!("Sandboxed command failed: {error}");
+                                let message = format!("Sandboxed action failed: {error}");
                                 if let Some(tool_call_id) = &tool_call_id {
                                     messages.push(ChatMessage::tool_result(
                                         tool_call_id.clone(),
@@ -250,7 +259,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 } else {
                                     messages.push(ChatMessage::new("workspace", message.clone()));
                                 }
-                                ui.status = format!("Sandboxed command failed: {error}");
+                                ui.status = format!("Sandboxed action failed: {error}");
                             }
                         }
                         if tool_call_id.is_some() {
@@ -791,6 +800,33 @@ fn prepare_next_approval(
                     )),
                 }
             }
+            "run_rust" => {
+                let arguments: RunRustArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid run_rust arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                match crate::tools::validate_rust_code(&arguments.code) {
+                    Ok(()) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: "sandboxed Rust code".to_owned(),
+                            operation: ApprovedOperation::RunRust(arguments.code),
+                        });
+                        ui.status = "Model requests sandboxed Rust code execution. Review it, then /approve or /deny.".to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("Rust code proposal rejected: {error:#}"),
+                    )),
+                }
+            }
             _ => messages.push(ChatMessage::tool_result(
                 call.id,
                 format!("Tool `{}` is not available.", call.name),
@@ -832,6 +868,28 @@ fn approve_pending_action(
         });
         return Ok(());
     }
+    if let ApprovedOperation::RunRust(code) = &approval.operation {
+        let Some(tool_call_id) = tool_call_id else {
+            bail!("Rust code execution must originate from a model tool request");
+        };
+        *state.request_in_flight = true;
+        state.ui.status = "Running approved Rust code in the sandbox...".to_owned();
+        let event_tx = context.event_tx.clone();
+        let code = code.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::tools::run_rust_code(&workspace, &code).map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("Code-mode worker failed: {error}"))
+            .and_then(|result| result);
+            let _ = event_tx.send(ModelEvent::CommandFinished {
+                tool_call_id: Some(tool_call_id),
+                result,
+            });
+        });
+        return Ok(());
+    }
     let result = match approval.operation {
         ApprovedOperation::ReadFile => crate::tools::read_text_file(&workspace, &approval.path),
         ApprovedOperation::ListFiles(path) => crate::tools::list_files(&workspace, &path),
@@ -844,6 +902,9 @@ fn approve_pending_action(
         }
         ApprovedOperation::RunCommand { .. } => {
             unreachable!("run commands are handled asynchronously above")
+        }
+        ApprovedOperation::RunRust(_) => {
+            unreachable!("Rust code is handled asynchronously above")
         }
     };
     match result {
@@ -1112,6 +1173,36 @@ mod tests {
                 .content
                 .contains("execution policy")
         );
+    }
+
+    #[test]
+    fn model_rust_execution_waits_for_explicit_approval() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let call = ToolCall {
+            id: "call_rust".to_owned(),
+            name: "run_rust".to_owned(),
+            arguments: r#"{"code":"fn main() { println!(\"hello\"); }"}"#.to_owned(),
+        };
+        let mut queued = VecDeque::from([call]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            !prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("valid Rust code proposal")
+        );
+        let approval = pending.as_ref().expect("pending approval");
+        assert!(matches!(approval.operation, ApprovedOperation::RunRust(_)));
+        assert!(approval.preview().contains("println!"));
+        assert!(ui.status.contains("/approve or /deny"));
+        assert_eq!(messages.len(), 0);
     }
 
     #[test]
