@@ -11,10 +11,10 @@ use crossterm::{
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span, Text},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use std::{
     io::{self, Stdout},
@@ -235,42 +235,87 @@ pub fn with_terminal<T>(
 }
 
 pub fn draw(frame: &mut ratatui::Frame<'_>, state: &UiState, request_in_flight: bool, model: &str) {
+    let composer_height = (state.input.matches('\n').count() + 3).clamp(5, 8) as u16;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
-            Constraint::Min(5),
-            Constraint::Length(5),
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(composer_height),
             Constraint::Length(1),
         ])
         .split(frame.area());
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            " Interpreter-RS ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!("  Rust terminal coding assistant  ·  {model}")),
-    ]));
+    let header = Paragraph::new(Text::from(vec![
+        Line::from(vec![
+            Span::styled("  ● ", Style::default().fg(Color::LightCyan)),
+            Span::styled(
+                "INTERPRETER-RS",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  ·  terminal coding assistant",
+                Style::default().fg(Color::Gray),
+            ),
+            Span::styled(format!("  ·  {model}"), Style::default().fg(Color::Cyan)),
+        ]),
+        Line::from(Span::styled(
+            "  Your workspace, your approvals",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ]))
+    .alignment(Alignment::Left);
     frame.render_widget(header, chunks[0]);
 
     let mut lines = Vec::new();
+    if state.messages.is_empty() {
+        let inner_height = chunks[1].height.saturating_sub(2) as usize;
+        let top_padding = inner_height.saturating_sub(6) / 2;
+        lines.resize_with(top_padding, || Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "A focused coding workspace",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Ask questions, explore files, or describe a code change.",
+            Style::default().fg(Color::Gray),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Enter", Style::default().fg(Color::Cyan)),
+            Span::styled(" send   ", Style::default().fg(Color::DarkGray)),
+            Span::styled("Shift+Enter", Style::default().fg(Color::Cyan)),
+            Span::styled(" newline   ", Style::default().fg(Color::DarkGray)),
+            Span::styled("/", Style::default().fg(Color::Cyan)),
+            Span::styled(" commands", Style::default().fg(Color::DarkGray)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            "File edits and commands pause for your approval.",
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
     for message in &state.messages {
         let (label, color) = match message.role.as_str() {
-            "user" => ("YOU", Color::Green),
-            "approval" => ("APPROVAL REQUIRED", Color::Yellow),
-            "tool" => ("TOOL RESULT", Color::Yellow),
-            "workspace" => ("WORKSPACE", Color::Blue),
-            _ => ("ASSISTANT", Color::Cyan),
+            "user" => ("› YOU", Color::Green),
+            "approval" => ("! APPROVAL REQUIRED", Color::Yellow),
+            "tool" => ("↳ TOOL RESULT", Color::Yellow),
+            "workspace" => ("# WORKSPACE", Color::Blue),
+            _ => ("◆ ASSISTANT", Color::LightCyan),
         };
         lines.push(Line::from(Span::styled(
             label,
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         )));
-        lines.extend(message.content.lines().map(Line::from));
+        lines.extend(
+            message
+                .content
+                .lines()
+                .map(|line| Line::from(format!("  {line}"))),
+        );
         lines.push(Line::from(""));
     }
     if request_in_flight {
@@ -280,52 +325,100 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, state: &UiState, request_in_flight: 
         )));
     }
     let transcript_text = Text::from(lines);
-    let transcript_height = chunks[1].height.saturating_sub(2) as usize;
-    let transcript_width = chunks[1].width.saturating_sub(2);
+    let transcript_height = chunks[1].height as usize;
+    let transcript_width = chunks[1].width;
     let total_lines = wrapped_line_count(&transcript_text, transcript_width);
     let max_scroll = total_lines.saturating_sub(transcript_height);
     let scroll = max_scroll.saturating_sub(state.scroll as usize) as u16;
     let transcript = Paragraph::new(transcript_text)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Conversation "),
-        )
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(transcript, chunks[1]);
 
     let cursor_before = &state.input[..state.cursor.min(state.input.len())];
     let cursor_row = cursor_before.matches('\n').count();
-    let cursor_column = cursor_before
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .chars()
-        .count();
-    let input_height = chunks[2].height.saturating_sub(2) as usize;
+    let cursor_column = UnicodeWidthStr::width(cursor_before.rsplit('\n').next().unwrap_or(""));
+    let input_height = chunks[2].height.saturating_sub(1) as usize;
     let input_scroll = cursor_row.saturating_sub(input_height.saturating_sub(1));
-    let composer = Paragraph::new(state.input.as_str())
-        .block(Block::default().borders(Borders::ALL).title(" Message "))
+    let composer_lines = if state.input.is_empty() {
+        vec![Line::from(vec![
+            Span::styled("› ", Style::default().fg(Color::Cyan)),
+            Span::styled(
+                "Ask anything, or type / for commands...",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])]
+    } else {
+        state
+            .input
+            .split('\n')
+            .enumerate()
+            .map(|(index, line)| {
+                Line::from(vec![
+                    Span::styled(
+                        if index == 0 { "› " } else { "  " },
+                        Style::default().fg(Color::Cyan),
+                    ),
+                    Span::raw(line),
+                ])
+            })
+            .collect()
+    };
+    let composer = Paragraph::new(Text::from(composer_lines))
+        .style(Style::default().fg(Color::White))
         .wrap(Wrap { trim: false })
         .scroll((input_scroll as u16, 0));
-    frame.render_widget(composer, chunks[2]);
-    let cursor_x = (cursor_column as u16 + 1).min(chunks[2].width.saturating_sub(2));
+    let separator = Line::from(Span::styled(
+        "─".repeat(chunks[2].width as usize),
+        Style::default().fg(Color::DarkGray),
+    ));
+    frame.render_widget(
+        Paragraph::new(separator),
+        ratatui::layout::Rect {
+            x: chunks[2].x,
+            y: chunks[2].y,
+            width: chunks[2].width,
+            height: 1,
+        },
+    );
+    let composer_area = ratatui::layout::Rect {
+        y: chunks[2].y.saturating_add(1),
+        height: chunks[2].height.saturating_sub(1),
+        ..chunks[2]
+    };
+    frame.render_widget(composer, composer_area);
+    let cursor_x = (cursor_column as u16 + 2).min(composer_area.width.saturating_sub(1));
     let cursor_y = (cursor_row.saturating_sub(input_scroll) as u16)
-        .min(chunks[2].height.saturating_sub(2))
-        + chunks[2].y
-        + 1;
-    frame.set_cursor_position((chunks[2].x + cursor_x, cursor_y));
+        .min(composer_area.height.saturating_sub(1))
+        + composer_area.y;
+    frame.set_cursor_position((composer_area.x + cursor_x, cursor_y));
 
     let status = if state.status.is_empty() {
-        " Enter send · Shift+Enter newline · /help · /quit ".to_owned()
+        Line::from(vec![
+            Span::styled(
+                if request_in_flight {
+                    "  ● Working "
+                } else {
+                    "  ● Ready "
+                },
+                Style::default().fg(if request_in_flight {
+                    Color::Yellow
+                } else {
+                    Color::Green
+                }),
+            ),
+            Span::styled(
+                "· /help for commands · /quit to exit",
+                Style::default().fg(Color::DarkGray),
+            ),
+        ])
     } else {
-        format!(" {} ", state.status)
+        Line::from(Span::styled(
+            format!("  {}", state.status),
+            Style::default().fg(Color::Yellow),
+        ))
     };
-    frame.render_widget(
-        Paragraph::new(status).style(Style::default().fg(Color::Yellow)),
-        chunks[3],
-    );
+    frame.render_widget(Paragraph::new(status), chunks[3]);
 
     let suggestions = slash_suggestions(state);
     if !suggestions.is_empty() {
@@ -364,9 +457,15 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, state: &UiState, request_in_flight: 
             let mut list_state = ListState::default();
             list_state.select(Some(selected - first));
             let popup = List::new(items)
-                .block(Block::default().borders(Borders::ALL).title(
-                    " Commands · ↑/↓ PgUp/PgDn · Enter select/run · Tab complete · Esc close ",
-                ))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(Color::Cyan))
+                        .title(
+                            " Commands · ↑/↓ PgUp/PgDn · Enter select/run · Tab complete · Esc close ",
+                        ),
+                )
                 .highlight_style(
                     Style::default()
                         .bg(Color::DarkGray)
@@ -1047,5 +1146,28 @@ mod tests {
         assert!(rendered.contains("/help"));
         assert!(rendered.contains("Show command help"));
         assert!(!rendered.contains("/files"));
+    }
+
+    #[test]
+    fn empty_chat_shows_welcome_and_inline_prompt() {
+        let state = UiState::default();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).expect("initialize test terminal");
+
+        terminal
+            .draw(|frame| draw(frame, &state, false, "test-model"))
+            .expect("render empty chat");
+
+        let rendered = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(rendered.contains("A focused coding workspace"));
+        assert!(rendered.contains("Ask anything, or type / for commands..."));
+        assert!(rendered.contains("Enter"));
+        assert!(!rendered.contains("Conversation"));
     }
 }
