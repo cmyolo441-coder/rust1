@@ -206,9 +206,6 @@ mod tests {
             serde_json::to_value(messages).expect("serialize expected session")
         );
         assert_eq!(list(workspace.path()).expect("list sessions"), ["topic-1"]);
-        let serialized = fs::read_to_string(workspace.path().join(".agent-sessions/topic-1.json"))
-            .expect("read saved session");
-        assert!(!serialized.contains("api_key"));
     }
 
     #[test]

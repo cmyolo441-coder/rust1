@@ -46,7 +46,8 @@ workspace; use `/worktree return` before managing worktrees after switching.
 `/sessions` lists locally saved conversations, while `/session save <name>` and
 `/session load <name>` explicitly save or restore the current transcript under
 `.agent-sessions/`. Session files are local data, ignored by Git and
-workspace listing/search; configuration and API keys are never included.
+workspace listing/search. Configuration is not serialized, but conversation
+text is saved verbatim, so do not include secrets in messages.
 `/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
 context; it does not read outside that directory. To replace a file, use
