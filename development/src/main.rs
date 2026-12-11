@@ -30,6 +30,8 @@ enum Command {
         #[arg(long, default_value = ".")]
         path: PathBuf,
     },
+    /// List Git worktrees through the available command sandbox.
+    Worktrees,
 }
 
 #[derive(Debug, Parser)]
@@ -55,6 +57,21 @@ async fn main() -> anyhow::Result<()> {
         println!(
             "{}",
             tools::search_files(&std::env::current_dir()?, path, query)?
+        );
+        return Ok(());
+    }
+    if matches!(&args.command, Some(Command::Worktrees)) {
+        println!(
+            "{}",
+            tools::run_workspace_command(
+                &std::env::current_dir()?,
+                "git",
+                &[
+                    "worktree".to_owned(),
+                    "list".to_owned(),
+                    "--porcelain".to_owned(),
+                ],
+            )?
         );
         return Ok(());
     }
@@ -84,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
             println!();
             Ok(())
         }
-        Some(Command::Files { .. } | Command::Search { .. }) => {
+        Some(Command::Files { .. } | Command::Search { .. } | Command::Worktrees) => {
             unreachable!("local workspace commands exit before loading configuration")
         }
         None => app::run(config).await,

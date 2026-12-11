@@ -18,7 +18,7 @@ enum ModelEvent {
     Delta(String),
     Finished(Result<Vec<ToolCall>, String>),
     CommandFinished {
-        tool_call_id: String,
+        tool_call_id: Option<String>,
         result: Result<String, String>,
     },
 }
@@ -230,30 +230,44 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                         request_in_flight = false;
                         match result {
                             Ok(output) => {
-                                messages.push(ChatMessage::tool_result(tool_call_id, output));
+                                if let Some(tool_call_id) = &tool_call_id {
+                                    messages.push(ChatMessage::tool_result(
+                                        tool_call_id.clone(),
+                                        output,
+                                    ));
+                                } else {
+                                    messages.push(ChatMessage::new("workspace", output));
+                                }
                                 ui.status = "Sandboxed command completed.".to_owned();
                             }
                             Err(error) => {
-                                messages.push(ChatMessage::tool_result(
-                                    tool_call_id,
-                                    format!("Sandboxed command failed: {error}"),
-                                ));
+                                let message = format!("Sandboxed command failed: {error}");
+                                if let Some(tool_call_id) = &tool_call_id {
+                                    messages.push(ChatMessage::tool_result(
+                                        tool_call_id.clone(),
+                                        message.clone(),
+                                    ));
+                                } else {
+                                    messages.push(ChatMessage::new("workspace", message.clone()));
+                                }
                                 ui.status = format!("Sandboxed command failed: {error}");
                             }
                         }
-                        let mut state = TurnState {
-                            pending_approval: &mut pending_approval,
-                            queued_tool_calls: &mut queued_tool_calls,
-                            messages: &mut messages,
-                            ui: &mut ui,
-                            request_in_flight: &mut request_in_flight,
-                        };
-                        let context = AgentContext {
-                            client: &client,
-                            config: &config,
-                            event_tx: &event_tx,
-                        };
-                        continue_after_tool_actions(&mut state, &context)?;
+                        if tool_call_id.is_some() {
+                            let mut state = TurnState {
+                                pending_approval: &mut pending_approval,
+                                queued_tool_calls: &mut queued_tool_calls,
+                                messages: &mut messages,
+                                ui: &mut ui,
+                                request_in_flight: &mut request_in_flight,
+                            };
+                            let context = AgentContext {
+                                client: &client,
+                                config: &config,
+                                event_tx: &event_tx,
+                            };
+                            continue_after_tool_actions(&mut state, &context)?;
+                        }
                     }
                 }
             }
@@ -336,7 +350,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add <name>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
                             }
                             "/files" => {
                                 match crate::tools::list_files(&std::env::current_dir()?, ".") {
@@ -393,6 +407,58 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             "/unwatch" => {
                                 file_watch = None;
                                 ui.status = "File watch stopped.".to_owned();
+                            }
+                            "/worktrees" => {
+                                match crate::tools::run_workspace_command(
+                                    &std::env::current_dir()?,
+                                    "git",
+                                    &[
+                                        "worktree".to_owned(),
+                                        "list".to_owned(),
+                                        "--porcelain".to_owned(),
+                                    ],
+                                ) {
+                                    Ok(worktrees) => {
+                                        messages.push(ChatMessage::new("workspace", worktrees));
+                                        ui.status = "Listed Git worktrees.".to_owned();
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not list worktrees: {error:#}");
+                                    }
+                                }
+                            }
+                            _ if prompt.starts_with("/worktree add ") => {
+                                let name = prompt["/worktree add ".len()..].trim();
+                                let args = vec![
+                                    "-c".to_owned(),
+                                    "core.hooksPath=/dev/null".to_owned(),
+                                    "worktree".to_owned(),
+                                    "add".to_owned(),
+                                    "--detach".to_owned(),
+                                    format!(".agent-worktrees/{name}"),
+                                    "HEAD".to_owned(),
+                                ];
+                                match crate::tools::validate_workspace_command("git", &args) {
+                                    Ok(()) => {
+                                        pending_approval = Some(PendingApproval {
+                                            tool_call_id: None,
+                                            path: format!(".agent-worktrees/{name}"),
+                                            operation: ApprovedOperation::RunCommand {
+                                                program: "git".to_owned(),
+                                                args,
+                                            },
+                                        });
+                                        ui.status = format!(
+                                            "Pending creation of detached worktree {name}; type /approve or /deny."
+                                        );
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Invalid worktree name: {error:#}");
+                                    }
+                                }
+                            }
+                            "/worktree" => {
+                                ui.status = "Usage: /worktrees or /worktree add <name>".to_owned();
                             }
                             "/watch" => {
                                 ui.status = "Usage: /watch <workspace-relative-file>".to_owned();
@@ -746,11 +812,8 @@ fn approve_pending_action(
     let is_model_action = tool_call_id.is_some();
     let workspace = std::env::current_dir()?;
     if let ApprovedOperation::RunCommand { program, args } = &approval.operation {
-        let Some(tool_call_id) = tool_call_id else {
-            bail!("sandboxed commands must originate from a model tool request");
-        };
         *state.request_in_flight = true;
-        state.ui.status = "Running approved command in the Linux sandbox...".to_owned();
+        state.ui.status = "Running approved command in the sandbox...".to_owned();
         let event_tx = context.event_tx.clone();
         let program = program.clone();
         let args = args.clone();

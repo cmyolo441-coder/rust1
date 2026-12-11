@@ -356,7 +356,7 @@ fn tool_definitions() -> Vec<ToolDefinition> {
             kind: "function",
             function: FunctionDefinition {
                 name: "run_command",
-                description: "Propose a policy-allowed development command. It runs only after user approval, in a network-isolated Linux Bubblewrap sandbox.",
+                description: "Propose a policy-allowed development command, including a detached Git worktree only under .agent-worktrees. It runs only after user approval in a network-isolated sandbox.",
                 parameters: serde_json::json!({
                     "type": "object",
                     "properties": {

@@ -25,6 +25,7 @@ cargo run                  # interactive terminal UI
 cargo run -- exec "Explain this Rust error"
 cargo run -- files [path]
 cargo run -- search "text to find" --path src
+cargo run -- worktrees
 ```
 
 Use `cargo run -- --config /path/to/config.toml` to load a different config
@@ -34,7 +35,9 @@ transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`,
 `/files [path]`, `/search <text>`, and `/quit` are local commands. The
 equivalent `files` and `search` CLI subcommands do not require API
 configuration. `/watch <file>` polls a workspace file for changes until
-`/unwatch` is entered. `/read <relative-path>` explicitly loads a UTF-8
+`/unwatch` is entered. `/worktrees` lists Git worktrees; `/worktree add <name>`
+proposes a detached worktree under `.agent-worktrees/<name>` and requires
+`/approve`. `/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
 context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
@@ -49,7 +52,9 @@ replacements, shown as a complete proposed file before saving.
 
 `run_command` is not an unrestricted shell. It accepts a small allowlist:
 read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
-plus `cargo fmt --all -- --check`, `cargo check`, `cargo test`, and
+`git worktree list --porcelain`, or the narrowly scoped
+`git worktree add --detach .agent-worktrees/<name> HEAD`, plus
+`cargo fmt --all -- --check`, `cargo check`, `cargo test`, and
 `cargo clippy --all-targets -- -D warnings`. Commands run without a shell,
 require approval, and on Linux are isolated with Bubblewrap: network is
 disabled, the workspace is the only writable host directory, execution is
@@ -65,5 +70,5 @@ streaming compatible-model API calls, bounded workspace listing/search,
 user-approved exact-text patches and atomic file replacement, and an
 approval-gated allowlisted command runner with Linux Bubblewrap isolation.
 macOS Seatbelt and Windows sandbox backends, MCP/ACP, skills/hooks, provider
-harnesses, session persistence, worktree management, and broader tool coverage
-are not implemented yet.
+harnesses, session persistence, worktree removal/switching, and broader tool
+coverage are not implemented yet.
