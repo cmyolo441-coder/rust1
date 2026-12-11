@@ -31,12 +31,15 @@ and press Enter. Responses stream into the
 transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`, and
 `/quit` are local commands. `/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
-context; it does not read outside that directory. The app does not execute
-model-proposed shell commands or edit files in this milestone.
+context; it does not read outside that directory. To replace a file, use
+`/write <relative-path>`, enter the complete replacement text, review it, then
+type `/approve` to save or `/deny` to discard. Writes are capped at 64 KiB,
+performed atomically, and cannot target paths outside the working directory
+or overwrite symlinks. The app does not execute model-proposed shell commands.
 
 ## Scope
 
 This is an early Rust-only foundation: config loading, terminal interface,
-streaming compatible-model API calls, basic local commands, and an explicitly
-invoked bounded file reader. File edits, shell tools, approvals, and session
-persistence are not implemented yet.
+streaming compatible-model API calls, basic local commands, bounded file
+reading, and user-approved atomic file replacement. Shell tools, automatic
+model tool calls, sandboxing, and session persistence are not implemented yet.
