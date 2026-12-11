@@ -27,6 +27,7 @@ cargo run -- exec "Explain this Rust error"
 cargo run -- files [path]
 cargo run -- search "text to find" --path src
 cargo run -- worktrees
+cargo run -- sessions
 ```
 
 Use `cargo run -- --config /path/to/config.toml` to load a different config

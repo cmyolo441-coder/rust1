@@ -35,6 +35,8 @@ enum Command {
     },
     /// List Git worktrees through the available command sandbox.
     Worktrees,
+    /// List saved terminal conversations without loading the model configuration.
+    Sessions,
 }
 
 #[derive(Debug, Parser)]
@@ -78,6 +80,15 @@ async fn main() -> anyhow::Result<()> {
         );
         return Ok(());
     }
+    if matches!(&args.command, Some(Command::Sessions)) {
+        let sessions = sessions::list(&std::env::current_dir()?)?;
+        if sessions.is_empty() {
+            println!("No saved conversation sessions.");
+        } else {
+            println!("{}", sessions.join("\n"));
+        }
+        return Ok(());
+    }
     let config = config::AppConfig::load(&args.config)?;
     match args.command {
         Some(Command::Exec { prompt }) => {
@@ -104,7 +115,9 @@ async fn main() -> anyhow::Result<()> {
             println!();
             Ok(())
         }
-        Some(Command::Files { .. } | Command::Search { .. } | Command::Worktrees) => {
+        Some(
+            Command::Files { .. } | Command::Search { .. } | Command::Worktrees | Command::Sessions,
+        ) => {
             unreachable!("local workspace commands exit before loading configuration")
         }
         None => app::run(config).await,
