@@ -166,6 +166,41 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
         requires_argument: false,
     },
     SlashCommand {
+        name: "effort none",
+        description: "Use no reasoning tokens",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort minimal",
+        description: "Use minimal reasoning effort",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort low",
+        description: "Use low reasoning effort",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort medium",
+        description: "Use medium reasoning effort",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort high",
+        description: "Use high reasoning effort",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort xhigh",
+        description: "Use extra-high reasoning effort",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort off",
+        description: "Omit reasoning_effort from API requests",
+        requires_argument: false,
+    },
+    SlashCommand {
         name: "status",
         description: "Show agent status",
         requires_argument: false,
@@ -587,7 +622,7 @@ fn slash_suggestions(state: &UiState) -> Vec<&'static SlashCommand> {
     let command_prefix = command_prefix.to_lowercase();
     if let Some((root, subcommand_prefix)) = command_prefix.split_once(char::is_whitespace) {
         if subcommand_prefix.contains(char::is_whitespace)
-            || !matches!(root, "session" | "worktree")
+            || !matches!(root, "session" | "worktree" | "effort")
         {
             return Vec::new();
         }
@@ -872,8 +907,55 @@ mod tests {
                 .iter()
                 .map(|command| command.name)
                 .collect::<Vec<_>>(),
-            ["effort"]
+            [
+                "effort",
+                "effort none",
+                "effort minimal",
+                "effort low",
+                "effort medium",
+                "effort high",
+                "effort xhigh",
+                "effort off"
+            ]
         );
+    }
+
+    #[test]
+    fn slash_popup_offers_and_runs_effort_levels() {
+        let state = UiState {
+            input: "/effort ".to_owned(),
+            cursor: 8,
+            ..UiState::default()
+        };
+        assert_eq!(
+            slash_suggestions(&state)
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>(),
+            [
+                "effort none",
+                "effort minimal",
+                "effort low",
+                "effort medium",
+                "effort high",
+                "effort xhigh",
+                "effort off"
+            ]
+        );
+
+        let mut state = UiState {
+            input: "/effort x".to_owned(),
+            cursor: 9,
+            ..UiState::default()
+        };
+        assert!(matches!(
+            handle_key(
+                &mut state,
+                event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            )
+            .expect("run selected effort"),
+            Some(UiAction::Submit(input)) if input == "/effort xhigh"
+        ));
     }
 
     #[test]
