@@ -23,25 +23,46 @@ be the API base URL (usually ending in `/v1`), not the full
 ```sh
 cargo run                  # interactive terminal UI
 cargo run -- exec "Explain this Rust error"
+cargo run -- files [path]
+cargo run -- search "text to find" --path src
 ```
 
 Use `cargo run -- --config /path/to/config.toml` to load a different config
 (for `exec`, place `--config` before `exec`). Inside the app, type a message
 and press Enter. Responses stream into the
-transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`, and
-`/quit` are local commands. `/read <relative-path>` explicitly loads a UTF-8
+transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`,
+`/files [path]`, `/search <text>`, and `/quit` are local commands. The
+equivalent `files` and `search` CLI subcommands do not require API
+configuration. `/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
 context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
 type `/approve` to save or `/deny` to discard. Writes are capped at 64 KiB,
 performed atomically, and cannot target paths outside the working directory
-or overwrite symlinks. The model may request `read_file` or propose
-`propose_file_write`; both pause for explicit approval. It has no shell or
-network tools.
+or overwrite symlinks. Workspace listing and literal text search skip
+symlinks, `.git`, `target`, `node_modules`, and `.venv`, and have bounded
+output. The model may request `read_file`, `list_files`, or `search_files`,
+propose `apply_patch` or `propose_file_write`, or request `run_command`; each
+request pauses for explicit approval. Patches are unique exact-text
+replacements, shown as a complete proposed file before saving.
+
+`run_command` is not an unrestricted shell. It accepts a small allowlist:
+read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
+plus `cargo fmt --all -- --check`, `cargo check`, `cargo test`, and
+`cargo clippy --all-targets -- -D warnings`. Commands run without a shell,
+require approval, and on Linux are isolated with Bubblewrap: network is
+disabled, the workspace is the only writable host directory, execution is
+limited to 30 seconds, and output is capped. On non-Linux platforms command
+execution fails closed until a native sandbox backend is implemented. No
+general-purpose model-directed networking, authentication, or arbitrary shell
+is provided.
 
 ## Scope
 
 This is an early Rust-only foundation: config loading, terminal interface,
-streaming compatible-model API calls, basic local commands, bounded file
-reading, and user-approved atomic file replacement. Shell tools, sandboxing,
-MCP/ACP, skills/hooks, and session persistence are not implemented yet.
+streaming compatible-model API calls, bounded workspace listing/search,
+user-approved exact-text patches and atomic file replacement, and an
+approval-gated allowlisted command runner with Linux Bubblewrap isolation.
+macOS Seatbelt and Windows sandbox backends, MCP/ACP, skills/hooks, provider
+harnesses, session persistence, file watching, and broader tool coverage are
+not implemented yet.

@@ -118,7 +118,7 @@ pub async fn stream(
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a coding assistant. Explain code clearly. You may request workspace file reads or propose file replacements using the available tools; every tool call requires user approval. Never claim a file was changed until the user approved it.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
@@ -300,6 +300,70 @@ fn tool_definitions() -> Vec<ToolDefinition> {
                         "content": { "type": "string", "description": "Complete replacement file contents." }
                     },
                     "required": ["path", "content"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "list_files",
+                description: "Request permission to list files inside the current workspace.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative directory or file; use . for the workspace root." }
+                    },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "search_files",
+                description: "Request permission to search UTF-8 text files inside the current workspace.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative directory or file." },
+                        "query": { "type": "string", "description": "Literal text to find." }
+                    },
+                    "required": ["path", "query"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "apply_patch",
+                description: "Propose a unique exact-text replacement in a workspace file. The user must approve before it is written.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Workspace-relative file path." },
+                        "search": { "type": "string", "description": "Exact existing text to replace; must match exactly once." },
+                        "replacement": { "type": "string", "description": "Replacement text." }
+                    },
+                    "required": ["path", "search", "replacement"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
+                name: "run_command",
+                description: "Propose a policy-allowed development command. It runs only after user approval, in a network-isolated Linux Bubblewrap sandbox.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "program": { "type": "string", "description": "Allowed program name, for example cargo or git." },
+                        "args": { "type": "array", "items": { "type": "string" }, "description": "Separate command-line arguments; shell syntax is not supported." }
+                    },
+                    "required": ["program", "args"],
                     "additionalProperties": false
                 }),
             },

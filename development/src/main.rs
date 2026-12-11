@@ -4,6 +4,7 @@ mod provider;
 mod tools;
 mod ui;
 
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use tokio::sync::mpsc;
@@ -14,6 +15,20 @@ enum Command {
     Exec {
         /// Prompt to send to the configured model.
         prompt: String,
+    },
+    /// List workspace files without loading the model configuration.
+    Files {
+        /// Workspace-relative file or directory.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+    /// Search workspace text files without loading the model configuration.
+    Search {
+        /// Literal text to find.
+        query: String,
+        /// Workspace-relative file or directory to search.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
     },
 }
 
@@ -30,6 +45,19 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+    if let Some(Command::Files { path }) = &args.command {
+        let path = path.to_str().context("Workspace path is not valid UTF-8")?;
+        println!("{}", tools::list_files(&std::env::current_dir()?, path)?);
+        return Ok(());
+    }
+    if let Some(Command::Search { query, path }) = &args.command {
+        let path = path.to_str().context("Workspace path is not valid UTF-8")?;
+        println!(
+            "{}",
+            tools::search_files(&std::env::current_dir()?, path, query)?
+        );
+        return Ok(());
+    }
     let config = config::AppConfig::load(&args.config)?;
     match args.command {
         Some(Command::Exec { prompt }) => {
@@ -55,6 +83,9 @@ async fn main() -> anyhow::Result<()> {
             task.await??;
             println!();
             Ok(())
+        }
+        Some(Command::Files { .. } | Command::Search { .. }) => {
+            unreachable!("local workspace commands exit before loading configuration")
         }
         None => app::run(config).await,
     }

@@ -75,7 +75,9 @@ pub fn draw(frame: &mut ratatui::Frame<'_>, state: &UiState, request_in_flight: 
     for message in &state.messages {
         let (label, color) = match message.role.as_str() {
             "user" => ("YOU", Color::Green),
-            "tool" => ("APPROVAL REQUIRED", Color::Yellow),
+            "approval" => ("APPROVAL REQUIRED", Color::Yellow),
+            "tool" => ("TOOL RESULT", Color::Yellow),
+            "workspace" => ("WORKSPACE", Color::Blue),
             _ => ("ASSISTANT", Color::Cyan),
         };
         lines.push(Line::from(Span::styled(

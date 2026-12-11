@@ -3,7 +3,7 @@ use crate::{
     provider::{self, ChatMessage, ToolCall},
     ui::{self, UiAction},
 };
-use anyhow::Context;
+use anyhow::{Context, bail};
 use reqwest::Client;
 use serde::Deserialize;
 use std::{collections::VecDeque, path::Path};
@@ -12,11 +12,18 @@ use tokio::sync::mpsc;
 enum ModelEvent {
     Delta(String),
     Finished(Result<Vec<ToolCall>, String>),
+    CommandFinished {
+        tool_call_id: String,
+        result: Result<String, String>,
+    },
 }
 
 enum ApprovedOperation {
     ReadFile,
+    ListFiles(String),
+    SearchFiles { path: String, query: String },
     WriteFile(String),
+    RunCommand { program: String, args: Vec<String> },
 }
 
 struct PendingApproval {
@@ -45,8 +52,21 @@ impl PendingApproval {
             ApprovedOperation::ReadFile => {
                 format!("Model requests permission to read:\n{}", self.path)
             }
+            ApprovedOperation::ListFiles(path) => {
+                format!("Model requests permission to list files under {path}.")
+            }
+            ApprovedOperation::SearchFiles { path, query } => {
+                format!("Model requests permission to search for {query:?} under {path}.")
+            }
             ApprovedOperation::WriteFile(content) => {
                 format!("Proposed replacement for {}\n\n{}", self.path, content)
+            }
+            ApprovedOperation::RunCommand { program, args } => {
+                format!(
+                    "Model requests command execution:\n{} {}",
+                    program,
+                    args.join(" ")
+                )
             }
         }
     }
@@ -61,6 +81,30 @@ struct ReadFileArguments {
 struct WriteFileArguments {
     path: String,
     content: String,
+}
+
+#[derive(Deserialize)]
+struct ListFilesArguments {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct SearchFilesArguments {
+    path: String,
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct ApplyPatchArguments {
+    path: String,
+    search: String,
+    replacement: String,
+}
+
+#[derive(Deserialize)]
+struct RunCommandArguments {
+    program: String,
+    args: Vec<String>,
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
@@ -124,13 +168,45 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             }
                         }
                     }
+                    ModelEvent::CommandFinished {
+                        tool_call_id,
+                        result,
+                    } => {
+                        request_in_flight = false;
+                        match result {
+                            Ok(output) => {
+                                messages.push(ChatMessage::tool_result(tool_call_id, output));
+                                ui.status = "Sandboxed command completed.".to_owned();
+                            }
+                            Err(error) => {
+                                messages.push(ChatMessage::tool_result(
+                                    tool_call_id,
+                                    format!("Sandboxed command failed: {error}"),
+                                ));
+                                ui.status = format!("Sandboxed command failed: {error}");
+                            }
+                        }
+                        let mut state = TurnState {
+                            pending_approval: &mut pending_approval,
+                            queued_tool_calls: &mut queued_tool_calls,
+                            messages: &mut messages,
+                            ui: &mut ui,
+                            request_in_flight: &mut request_in_flight,
+                        };
+                        let context = AgentContext {
+                            client: &client,
+                            config: &config,
+                            event_tx: &event_tx,
+                        };
+                        continue_after_tool_actions(&mut state, &context)?;
+                    }
                 }
             }
 
             ui.messages.clone_from(&messages);
             if let Some(approval) = &pending_approval {
                 ui.messages
-                    .push(ChatMessage::new("tool", approval.preview()));
+                    .push(ChatMessage::new("approval", approval.preview()));
             }
             terminal.draw(|frame| ui::draw(frame, &ui, request_in_flight, &config.model))?;
 
@@ -191,7 +267,59 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                            }
+                            "/files" => {
+                                match crate::tools::list_files(&std::env::current_dir()?, ".") {
+                                    Ok(files) => {
+                                        messages.push(ChatMessage::new(
+                                            "workspace",
+                                            format!("Workspace files:\n{files}"),
+                                        ));
+                                        ui.status = "Listed workspace files.".to_owned();
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not list files: {error:#}");
+                                    }
+                                }
+                            }
+                            _ if prompt.starts_with("/files ") => {
+                                let path = prompt["/files ".len()..].trim();
+                                let display_path = if path.is_empty() { "." } else { path };
+                                match crate::tools::list_files(
+                                    &std::env::current_dir()?,
+                                    display_path,
+                                ) {
+                                    Ok(files) => {
+                                        messages.push(ChatMessage::new(
+                                            "workspace",
+                                            format!("Files under {display_path}:\n{files}"),
+                                        ));
+                                        ui.status = format!("Listed files under {display_path}.");
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not list files: {error:#}");
+                                    }
+                                }
+                            }
+                            _ if prompt.starts_with("/search ") => {
+                                let query = prompt["/search ".len()..].trim();
+                                match crate::tools::search_files(
+                                    &std::env::current_dir()?,
+                                    ".",
+                                    query,
+                                ) {
+                                    Ok(matches) => {
+                                        messages.push(ChatMessage::new(
+                                            "workspace",
+                                            format!("Workspace search for {query:?}:\n{matches}"),
+                                        ));
+                                        ui.status = "Workspace search completed.".to_owned();
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not search files: {error:#}");
+                                    }
+                                }
                             }
                             _ if prompt.starts_with("/read ") => {
                                 let path = prompt["/read ".len()..].trim();
@@ -372,6 +500,143 @@ fn prepare_next_approval(
                     )),
                 }
             }
+            "list_files" => {
+                let arguments: ListFilesArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid list_files arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                match crate::tools::validate_directory_target(workspace, &arguments.path) {
+                    Ok(_) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: arguments.path.clone(),
+                            operation: ApprovedOperation::ListFiles(arguments.path),
+                        });
+                        ui.status =
+                            "Model requests workspace file listing. Review and /approve or /deny."
+                                .to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("File listing request rejected: {error:#}"),
+                    )),
+                }
+            }
+            "search_files" => {
+                let arguments: SearchFilesArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid search_files arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                if arguments.query.trim().is_empty() || arguments.query.len() > 1024 {
+                    messages.push(ChatMessage::tool_result(
+                        call.id,
+                        "Search query must contain 1 to 1024 bytes.".to_owned(),
+                    ));
+                    continue;
+                }
+                match crate::tools::validate_directory_target(workspace, &arguments.path) {
+                    Ok(_) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: arguments.path.clone(),
+                            operation: ApprovedOperation::SearchFiles {
+                                path: arguments.path,
+                                query: arguments.query,
+                            },
+                        });
+                        ui.status =
+                            "Model requests a workspace text search. Review and /approve or /deny."
+                                .to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("File search request rejected: {error:#}"),
+                    )),
+                }
+            }
+            "apply_patch" => {
+                let arguments: ApplyPatchArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid apply_patch arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                let updated = crate::tools::apply_text_patch(
+                    workspace,
+                    &arguments.path,
+                    &arguments.search,
+                    &arguments.replacement,
+                );
+                match updated.and_then(|contents| {
+                    crate::tools::validate_write_target(workspace, &arguments.path)?;
+                    crate::tools::validate_write_content(&contents)?;
+                    Ok(contents)
+                }) {
+                    Ok(contents) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: arguments.path,
+                            operation: ApprovedOperation::WriteFile(contents),
+                        });
+                        ui.status = "Model proposed a unique text patch. Review it, then /approve or /deny.".to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("Patch proposal rejected: {error:#}"),
+                    )),
+                }
+            }
+            "run_command" => {
+                let arguments: RunCommandArguments = match serde_json::from_str(&call.arguments) {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid run_command arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                match crate::tools::validate_workspace_command(&arguments.program, &arguments.args)
+                {
+                    Ok(()) => {
+                        let display = format!("{} {}", arguments.program, arguments.args.join(" "));
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: display,
+                            operation: ApprovedOperation::RunCommand {
+                                program: arguments.program,
+                                args: arguments.args,
+                            },
+                        });
+                        ui.status = "Model requests a sandboxed development command. Review and /approve or /deny.".to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("Command rejected by execution policy: {error:#}"),
+                    )),
+                }
+            }
             _ => messages.push(ChatMessage::tool_result(
                 call.id,
                 format!("Tool `{}` is not available.", call.name),
@@ -392,11 +657,42 @@ fn approve_pending_action(
     let tool_call_id = approval.tool_call_id;
     let is_model_action = tool_call_id.is_some();
     let workspace = std::env::current_dir()?;
+    if let ApprovedOperation::RunCommand { program, args } = &approval.operation {
+        let Some(tool_call_id) = tool_call_id else {
+            bail!("sandboxed commands must originate from a model tool request");
+        };
+        *state.request_in_flight = true;
+        state.ui.status = "Running approved command in the Linux sandbox...".to_owned();
+        let event_tx = context.event_tx.clone();
+        let program = program.clone();
+        let args = args.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::tools::run_workspace_command(&workspace, &program, &args)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .await
+            .map_err(|error| format!("Sandbox worker failed: {error}"))
+            .and_then(|result| result);
+            let _ = event_tx.send(ModelEvent::CommandFinished {
+                tool_call_id,
+                result,
+            });
+        });
+        return Ok(());
+    }
     let result = match approval.operation {
         ApprovedOperation::ReadFile => crate::tools::read_text_file(&workspace, &approval.path),
+        ApprovedOperation::ListFiles(path) => crate::tools::list_files(&workspace, &path),
+        ApprovedOperation::SearchFiles { path, query } => {
+            crate::tools::search_files(&workspace, &path, &query)
+        }
         ApprovedOperation::WriteFile(content) => {
             crate::tools::write_text_file(&workspace, &approval.path, &content)
                 .map(|path| format!("File saved: {}", path.display()))
+        }
+        ApprovedOperation::RunCommand { .. } => {
+            unreachable!("run commands are handled asynchronously above")
         }
     };
     match result {
@@ -568,5 +864,102 @@ mod tests {
         assert!(pending.is_none());
         assert_eq!(messages[0].role, "tool");
         assert!(messages[0].content.contains("outside"));
+    }
+
+    #[test]
+    fn model_patch_is_previewed_before_it_changes_a_file() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let target = workspace.path().join("sample.rs");
+        fs::write(&target, "let value = 1;\n").expect("write fixture");
+        let call = ToolCall {
+            id: "call_patch".to_owned(),
+            name: "apply_patch".to_owned(),
+            arguments: r#"{"path":"sample.rs","search":"value = 1","replacement":"value = 2"}"#
+                .to_owned(),
+        };
+        let mut queued = VecDeque::from([call]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            !prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("valid patch proposal")
+        );
+        assert_eq!(
+            fs::read_to_string(target).expect("unchanged file"),
+            "let value = 1;\n"
+        );
+        assert!(
+            pending
+                .as_ref()
+                .expect("pending approval")
+                .preview()
+                .contains("let value = 2;")
+        );
+    }
+
+    #[test]
+    fn model_command_requires_approval_and_passes_policy_first() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let allowed = ToolCall {
+            id: "call_command".to_owned(),
+            name: "run_command".to_owned(),
+            arguments: r#"{"program":"git","args":["status","--short"]}"#.to_owned(),
+        };
+        let mut queued = VecDeque::from([allowed]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            !prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("allowed command proposal")
+        );
+        assert!(
+            matches!(
+                pending.as_ref().map(|approval| &approval.operation),
+                Some(ApprovedOperation::RunCommand { .. })
+            ),
+            "command must wait for /approve"
+        );
+
+        let denied = ToolCall {
+            id: "call_shell".to_owned(),
+            name: "run_command".to_owned(),
+            arguments: r#"{"program":"sh","args":["-c","echo unsafe"]}"#.to_owned(),
+        };
+        let mut queued = VecDeque::from([denied]);
+        let mut pending = None;
+        assert!(
+            prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("policy rejection continues the turn")
+        );
+        assert!(pending.is_none());
+        assert!(
+            messages
+                .last()
+                .expect("policy result")
+                .content
+                .contains("execution policy")
+        );
     }
 }

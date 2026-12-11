@@ -1,22 +1,34 @@
 use anyhow::{Context, bail};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const MAX_FILE_BYTES: u64 = 32 * 1024;
 const MAX_WRITE_BYTES: usize = 64 * 1024;
+const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_SEARCH_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_SEARCH_RESULTS: usize = 100;
+const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
+const MAX_DIRECTORY_ENTRIES: usize = 10_000;
+const MAX_COMMAND_RUNTIME: Duration = Duration::from_secs(30);
+const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
 
 pub fn read_text_file(workspace: &Path, requested_path: &str) -> anyhow::Result<String> {
     let file_path = validate_read_target(workspace, requested_path)?;
-
-    let metadata = fs::metadata(&file_path).context("Could not inspect file")?;
-    if metadata.len() > MAX_FILE_BYTES {
+    let file = fs::File::open(&file_path).context("Could not open file")?;
+    let mut contents = String::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_string(&mut contents)
+        .context("file is not valid UTF-8 text or could not be read")?;
+    if contents.len() as u64 > MAX_FILE_BYTES {
         bail!("file is larger than 32 KiB; choose a smaller file");
     }
-
-    fs::read_to_string(&file_path).context("file is not valid UTF-8 text or could not be read")
+    Ok(contents)
 }
 
 pub fn validate_read_target(workspace: &Path, requested_path: &str) -> anyhow::Result<PathBuf> {
@@ -85,6 +97,425 @@ pub fn write_text_file(
 pub fn validate_write_content(contents: &str) -> anyhow::Result<()> {
     if contents.len() > MAX_WRITE_BYTES {
         bail!("content is larger than 64 KiB");
+    }
+    Ok(())
+}
+
+pub fn list_files(workspace: &Path, requested_path: &str) -> anyhow::Result<String> {
+    let target = validate_directory_target(workspace, requested_path)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let mut files = Vec::new();
+    let mut visited = 0;
+    if target.is_file() {
+        files.push(target);
+    } else {
+        collect_files(&target, &mut files, &mut visited, 0)?;
+    }
+    files.sort();
+
+    let mut output = files
+        .iter()
+        .take(500)
+        .map(|path| {
+            path.strip_prefix(&workspace)
+                .unwrap_or(path)
+                .display()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if files.len() > 500 {
+        output.push_str(&format!("\n... {} more files omitted", files.len() - 500));
+    }
+    if output.is_empty() {
+        output.push_str("No files found.");
+    }
+    Ok(truncate_output(output, MAX_SEARCH_OUTPUT_BYTES))
+}
+
+pub fn search_files(workspace: &Path, requested_path: &str, query: &str) -> anyhow::Result<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("search text cannot be empty");
+    }
+    if query.len() > 1024 {
+        bail!("search text cannot exceed 1 KiB");
+    }
+
+    let target = validate_directory_target(workspace, requested_path)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let mut files = Vec::new();
+    let mut visited = 0;
+    if target.is_file() {
+        files.push(target);
+    } else {
+        collect_files(&target, &mut files, &mut visited, 0)?;
+    }
+    files.sort();
+
+    let mut output = Vec::new();
+    let mut bytes_scanned = 0_u64;
+    let mut omitted = 0;
+    for path in files {
+        let metadata = fs::metadata(&path).context("Could not inspect search file")?;
+        if metadata.len() > MAX_SEARCH_FILE_BYTES
+            || bytes_scanned.saturating_add(metadata.len()) > MAX_SEARCH_TOTAL_BYTES
+        {
+            omitted += 1;
+            continue;
+        }
+        bytes_scanned += metadata.len();
+        let file = fs::File::open(&path).context("Could not open search file")?;
+        let mut contents = String::new();
+        match file
+            .take(MAX_SEARCH_FILE_BYTES + 1)
+            .read_to_string(&mut contents)
+        {
+            Ok(_) if contents.len() as u64 <= MAX_SEARCH_FILE_BYTES => {}
+            Ok(_) => {
+                omitted += 1;
+                continue;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(error) => return Err(error).context("Could not read search file"),
+        }
+        let relative = path.strip_prefix(&workspace).unwrap_or(&path).display();
+        for (index, line) in contents.lines().enumerate() {
+            if line.contains(query) {
+                let preview = line.chars().take(512).collect::<String>();
+                let truncated = line.chars().count() > 512;
+                output.push(format!(
+                    "{relative}:{}: {}{}",
+                    index + 1,
+                    preview.trim(),
+                    if truncated { "..." } else { "" }
+                ));
+                if output.len() == MAX_SEARCH_RESULTS {
+                    break;
+                }
+            }
+        }
+        if output.len() == MAX_SEARCH_RESULTS {
+            break;
+        }
+    }
+    if omitted > 0 {
+        output.push(format!(
+            "... skipped {omitted} files over the 1 MiB per-file or 16 MiB total scan limit"
+        ));
+    }
+    if output.is_empty() {
+        output.push("No matches found.".to_owned());
+    }
+    Ok(truncate_output(output.join("\n"), MAX_SEARCH_OUTPUT_BYTES))
+}
+
+pub fn apply_text_patch(
+    workspace: &Path,
+    requested_path: &str,
+    search: &str,
+    replacement: &str,
+) -> anyhow::Result<String> {
+    if search.is_empty() {
+        bail!("patch search text cannot be empty");
+    }
+    let original = read_text_file(workspace, requested_path)?;
+    let mut matches = original.match_indices(search);
+    let Some((index, _)) = matches.next() else {
+        bail!("patch context was not found in the target file");
+    };
+    if matches.next().is_some() {
+        bail!("patch context is ambiguous; include more surrounding text");
+    }
+    let mut updated =
+        String::with_capacity(original.len().saturating_sub(search.len()) + replacement.len());
+    updated.push_str(&original[..index]);
+    updated.push_str(replacement);
+    updated.push_str(&original[index + search.len()..]);
+    validate_write_content(&updated)?;
+    Ok(updated)
+}
+
+pub fn validate_workspace_command(program: &str, args: &[String]) -> anyhow::Result<()> {
+    let allowed = matches!(
+        (
+            program,
+            args.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+        ),
+        ("git", ["status", "--short"])
+            | ("git", ["diff", "--stat"])
+            | ("git", ["log", "-5", "--oneline"])
+            | ("cargo", ["fmt", "--all", "--", "--check"])
+            | ("cargo", ["check"])
+            | ("cargo", ["test"])
+            | ("cargo", ["clippy", "--all-targets", "--", "-D", "warnings"])
+    );
+    if !allowed {
+        bail!(
+            "command is not in the workspace execution policy; allowed commands are read-only git status/diff/log and cargo fmt --check, check, test, or clippy"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("sandboxed commands are currently supported only on Linux");
+    #[cfg(target_os = "linux")]
+    if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
+        bail!("Bubblewrap (bwrap) is required for sandboxed command execution");
+    }
+    Ok(())
+}
+
+pub fn run_workspace_command(
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+) -> anyhow::Result<String> {
+    validate_workspace_command(program, args)?;
+    #[cfg(target_os = "linux")]
+    {
+        run_linux_sandboxed_command(workspace, program, args)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (workspace, program, args);
+        bail!("sandboxed commands are currently supported only on Linux")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_sandboxed_command(
+    workspace: &Path,
+    program: &str,
+    args: &[String],
+) -> anyhow::Result<String> {
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let mut command = Command::new("/usr/bin/bwrap");
+    if !Path::new("/usr/bin/bwrap").is_file() {
+        command = Command::new("/bin/bwrap");
+    }
+    command.args([
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-all",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind",
+        "/bin",
+        "/bin",
+        "--ro-bind",
+        "/lib",
+        "/lib",
+        "--dir",
+        "/workspace",
+        "--bind",
+    ]);
+    command.arg(&workspace).args([
+        "/workspace",
+        "--chdir",
+        "/workspace",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/tmp/cargo",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "CARGO_HOME",
+        "/tmp/cargo",
+        "--setenv",
+        "PATH",
+        "/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+    ]);
+    bind_optional_read_only(&mut command, Path::new("/lib64"), "/lib64");
+    bind_optional_read_only(
+        &mut command,
+        Path::new("/usr/local/cargo"),
+        "/usr/local/cargo",
+    );
+    bind_optional_read_only(&mut command, Path::new("/usr/local/bin"), "/usr/local/bin");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.as_ref().map(|home| home.join(".cargo")));
+    if let Some(cargo_home) = cargo_home {
+        for cache in ["registry", "git"] {
+            bind_optional_read_only(
+                &mut command,
+                &cargo_home.join(cache),
+                &format!("/tmp/cargo/{cache}"),
+            );
+        }
+    }
+    if let Some(rustup_home) = std::env::var_os("RUSTUP_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|home| home.join(".rustup")))
+    {
+        bind_optional_read_only(&mut command, &rustup_home, "/tmp/rustup");
+        command.args(["--setenv", "RUSTUP_HOME", "/tmp/rustup"]);
+    }
+    command.arg("--").arg(program).args(args);
+
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Could not start Bubblewrap sandbox")?;
+    let stdout = child
+        .stdout
+        .take()
+        .context("Could not capture sandbox output")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("Could not capture sandbox errors")?;
+    let stdout_reader = thread::spawn(|| read_limited_output(stdout));
+    let stderr_reader = thread::spawn(|| read_limited_output(stderr));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
+                return Err(error).context("Could not check sandbox process");
+            }
+        }
+        if started.elapsed() >= MAX_COMMAND_RUNTIME {
+            child
+                .kill()
+                .context("Could not stop timed-out sandbox process")?;
+            child.wait().context("Could not reap sandbox process")?;
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            bail!("sandboxed command timed out after 30 seconds");
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = stdout_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("Sandbox stdout reader panicked"))??;
+    let stderr = stderr_reader
+        .join()
+        .map_err(|_| anyhow::anyhow!("Sandbox stderr reader panicked"))??;
+    Ok(format!(
+        "Exit status: {}\nstdout:\n{}\nstderr:\n{}",
+        status.code().unwrap_or(-1),
+        stdout,
+        stderr
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn bind_optional_read_only(command: &mut Command, source: &Path, destination: &str) {
+    if source.is_dir() {
+        if destination.starts_with("/tmp/") {
+            command.args(["--dir", destination]);
+        }
+        command.args(["--ro-bind"]).arg(source).arg(destination);
+    }
+}
+
+fn read_limited_output(mut reader: impl Read) -> std::io::Result<String> {
+    let mut bytes = Vec::with_capacity(MAX_COMMAND_OUTPUT_BYTES);
+    let mut buffer = [0; 4096];
+    let mut truncated = false;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(bytes.len());
+        bytes.extend_from_slice(&buffer[..count.min(remaining)]);
+        truncated |= count > remaining;
+    }
+    let mut output = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        output.push_str("\n... output truncated at 16 KiB");
+    }
+    Ok(output)
+}
+
+fn truncate_output(mut output: String, max_bytes: usize) -> String {
+    if output.len() <= max_bytes {
+        return output;
+    }
+    let mut end = max_bytes;
+    while !output.is_char_boundary(end) {
+        end -= 1;
+    }
+    output.truncate(end);
+    output.push_str("\n... output truncated");
+    output
+}
+
+pub fn validate_directory_target(
+    workspace: &Path,
+    requested_path: &str,
+) -> anyhow::Result<PathBuf> {
+    let relative_path = validate_relative_path(requested_path)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    let target = fs::canonicalize(workspace.join(relative_path))
+        .with_context(|| format!("Could not find {requested_path}"))?;
+    if !target.starts_with(&workspace) {
+        bail!("path is outside the current working directory");
+    }
+    if !fs::metadata(&target)
+        .context("Could not inspect path")?
+        .is_dir()
+        && !fs::metadata(&target)
+            .context("Could not inspect path")?
+            .is_file()
+    {
+        bail!("path is not a regular file or directory");
+    }
+    Ok(target)
+}
+
+fn collect_files(
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+    visited: &mut usize,
+    depth: usize,
+) -> anyhow::Result<()> {
+    if depth > 32 {
+        return Ok(());
+    }
+    let mut entries = fs::read_dir(directory)
+        .with_context(|| format!("Could not list {}", directory.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .context("Could not read directory entries")?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        *visited += 1;
+        if *visited > MAX_DIRECTORY_ENTRIES {
+            bail!("workspace traversal reached the 10,000-entry limit");
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let file_type = entry.file_type().context("Could not inspect file entry")?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if matches!(name.as_ref(), ".git" | "target" | "node_modules" | ".venv") {
+                continue;
+            }
+            collect_files(&entry.path(), files, visited, depth + 1)?;
+        } else if file_type.is_file() {
+            files.push(entry.path());
+        }
     }
     Ok(())
 }
@@ -169,6 +600,106 @@ mod tests {
             "created"
         );
         assert!(write_text_file(workspace.path(), "../outside.txt", "no").is_err());
+    }
+
+    #[test]
+    fn lists_and_searches_workspace_files_with_bounds() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        fs::create_dir(workspace.path().join("src")).expect("create source directory");
+        fs::create_dir(workspace.path().join("target")).expect("create target directory");
+        fs::write(workspace.path().join("src/main.rs"), "fn main() {}\n")
+            .expect("write source fixture");
+        fs::write(
+            workspace.path().join("target/generated.rs"),
+            "fn main() {}\n",
+        )
+        .expect("write generated fixture");
+
+        let files = list_files(workspace.path(), ".").expect("list files");
+        assert!(files.contains("src/main.rs"));
+        assert!(!files.contains("target/generated.rs"));
+        let matches =
+            search_files(workspace.path(), "src", "fn main").expect("search source directory");
+        assert!(matches.contains("src/main.rs:1: fn main() {}"));
+        assert!(
+            search_files(workspace.path(), ".", "not present")
+                .expect("empty search result")
+                .contains("No matches")
+        );
+    }
+
+    #[test]
+    fn exact_text_patch_requires_one_match() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        fs::write(workspace.path().join("sample.rs"), "let value = 1;\n").expect("write fixture");
+
+        assert_eq!(
+            apply_text_patch(workspace.path(), "sample.rs", "value = 1", "value = 2")
+                .expect("unique exact replacement"),
+            "let value = 2;\n"
+        );
+        assert!(apply_text_patch(workspace.path(), "sample.rs", "missing", "new").is_err());
+        fs::write(
+            workspace.path().join("sample.rs"),
+            "value = 1;\nvalue = 1;\n",
+        )
+        .expect("write ambiguous fixture");
+        assert!(apply_text_patch(workspace.path(), "sample.rs", "value = 1", "value = 2").is_err());
+    }
+
+    #[test]
+    fn command_policy_rejects_arbitrary_shell_execution() {
+        assert!(
+            validate_workspace_command("sh", &["-c".to_owned(), "echo unsafe".to_owned()]).is_err()
+        );
+        assert!(
+            validate_workspace_command("git", &["status".to_owned(), "--short".to_owned()]).is_ok()
+        );
+        assert!(validate_workspace_command("cargo", &["run".to_owned()]).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runs_an_allowed_git_command_in_bubblewrap() {
+        if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
+            return;
+        }
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(workspace.path())
+            .status()
+            .expect("initialize temporary repository");
+        assert!(init.success());
+
+        let output = run_workspace_command(
+            workspace.path(),
+            "git",
+            &["status".to_owned(), "--short".to_owned()],
+        )
+        .expect("sandboxed git status");
+        assert!(output.contains("Exit status: 0"), "{output}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn runs_cargo_format_check_in_bubblewrap() {
+        if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
+            return;
+        }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let output = run_workspace_command(
+            workspace,
+            "cargo",
+            &[
+                "fmt".to_owned(),
+                "--all".to_owned(),
+                "--".to_owned(),
+                "--check".to_owned(),
+            ],
+        )
+        .expect("sandboxed cargo fmt");
+        assert!(output.contains("Exit status: 0"), "{output}");
     }
 
     #[cfg(unix)]
