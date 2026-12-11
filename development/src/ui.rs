@@ -22,6 +22,8 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
+const MAX_PROMPT_HISTORY: usize = 200;
+
 #[derive(Default)]
 pub struct UiState {
     pub messages: Vec<ChatMessage>,
@@ -31,6 +33,9 @@ pub struct UiState {
     pub scroll: u16,
     slash_selection: usize,
     slash_popup_dismissed: bool,
+    prompt_history: Vec<String>,
+    history_position: Option<usize>,
+    history_draft: Option<(String, usize)>,
 }
 
 pub enum UiAction {
@@ -153,6 +158,11 @@ const SLASH_COMMANDS: &[SlashCommand] = &[
     SlashCommand {
         name: "model",
         description: "Show or change the model",
+        requires_argument: false,
+    },
+    SlashCommand {
+        name: "effort",
+        description: "Show or change reasoning effort",
         requires_argument: false,
     },
     SlashCommand {
@@ -366,9 +376,12 @@ fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Optio
             if let Some(command) = selected_slash_suggestion(state) {
                 return accept_slash_command(state, command);
             }
+            let prompt = state.input.clone();
+            add_prompt_history(state, &prompt);
             let input = std::mem::take(&mut state.input);
             state.cursor = 0;
             state.slash_selection = 0;
+            reset_history_navigation(state);
             Ok(Some(UiAction::Submit(input)))
         }
         KeyCode::Char(character) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -386,6 +399,7 @@ fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Optio
                 state.cursor = previous;
                 state.slash_selection = 0;
                 state.slash_popup_dismissed = false;
+                reset_history_navigation(state);
             }
             Ok(None)
         }
@@ -396,6 +410,7 @@ fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Optio
                     .drain(state.cursor..state.cursor + character.len_utf8());
                 state.slash_selection = 0;
                 state.slash_popup_dismissed = false;
+                reset_history_navigation(state);
             }
             Ok(None)
         }
@@ -437,6 +452,7 @@ fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Optio
                 state.cursor = 0;
                 state.slash_selection = 0;
                 state.slash_popup_dismissed = false;
+                reset_history_navigation(state);
             }
             Ok(None)
         }
@@ -449,9 +465,19 @@ fn handle_key(state: &mut UiState, key: event::KeyEvent) -> anyhow::Result<Optio
             };
             Ok(None)
         }
+        KeyCode::Up if state.input.contains('\n') && state.history_position.is_none() => Ok(None),
+        KeyCode::Up => {
+            show_previous_prompt(state);
+            Ok(None)
+        }
         KeyCode::Down if !slash_suggestions(state).is_empty() => {
             let count = slash_suggestions(state).len();
             state.slash_selection = (state.slash_selection + 1) % count;
+            Ok(None)
+        }
+        KeyCode::Down if state.input.contains('\n') && state.history_position.is_none() => Ok(None),
+        KeyCode::Down => {
+            show_next_prompt(state);
             Ok(None)
         }
         KeyCode::Tab if selected_slash_suggestion(state).is_some() => {
@@ -485,6 +511,64 @@ fn insert_text(state: &mut UiState, text: &str) {
     state.cursor += text.len();
     state.slash_selection = 0;
     state.slash_popup_dismissed = false;
+    reset_history_navigation(state);
+}
+
+fn add_prompt_history(state: &mut UiState, prompt: &str) {
+    if prompt.trim().is_empty() {
+        return;
+    }
+    if state
+        .prompt_history
+        .last()
+        .is_none_or(|previous| previous != prompt)
+    {
+        state.prompt_history.push(prompt.to_owned());
+        if state.prompt_history.len() > MAX_PROMPT_HISTORY {
+            state.prompt_history.remove(0);
+        }
+    }
+    reset_history_navigation(state);
+}
+
+fn reset_history_navigation(state: &mut UiState) {
+    state.history_position = None;
+    state.history_draft = None;
+}
+
+fn show_previous_prompt(state: &mut UiState) {
+    if state.prompt_history.is_empty() {
+        return;
+    }
+    let position = match state.history_position {
+        Some(0) => return,
+        Some(position) => position - 1,
+        None => {
+            state.history_draft = Some((state.input.clone(), state.cursor));
+            state.prompt_history.len() - 1
+        }
+    };
+    state.history_position = Some(position);
+    state.input = state.prompt_history[position].clone();
+    state.cursor = state.input.len();
+}
+
+fn show_next_prompt(state: &mut UiState) {
+    let Some(position) = state.history_position else {
+        return;
+    };
+    if position + 1 < state.prompt_history.len() {
+        let next = position + 1;
+        state.history_position = Some(next);
+        state.input = state.prompt_history[next].clone();
+        state.cursor = state.input.len();
+    } else {
+        state.history_position = None;
+        if let Some((draft, cursor)) = state.history_draft.take() {
+            state.input = draft;
+            state.cursor = cursor.min(state.input.len());
+        }
+    }
 }
 
 fn slash_suggestions(state: &UiState) -> Vec<&'static SlashCommand> {
@@ -545,6 +629,7 @@ fn complete_slash_command(state: &mut UiState, command: &SlashCommand) {
     state.cursor = state.input.len();
     state.slash_selection = 0;
     state.slash_popup_dismissed = false;
+    reset_history_navigation(state);
 }
 
 fn accept_slash_command(
@@ -564,6 +649,7 @@ fn accept_slash_command(
     state.cursor = 0;
     state.slash_selection = 0;
     state.slash_popup_dismissed = false;
+    add_prompt_history(state, &format!("/{}", command.name));
     Ok(Some(UiAction::Submit(format!("/{}", command.name))))
 }
 
@@ -604,6 +690,108 @@ mod tests {
 
         assert_eq!(state.input, "a界b");
         assert_eq!(&state.input[..state.cursor], "a界");
+    }
+
+    #[test]
+    fn prompt_history_browsing_restores_the_original_draft_and_cursor() {
+        let mut state = UiState {
+            input: "draft界".to_owned(),
+            cursor: "draft".len(),
+            ..UiState::default()
+        };
+        add_prompt_history(&mut state, "first");
+        add_prompt_history(&mut state, "second");
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        )
+        .expect("browse newest prompt");
+        assert_eq!(state.input, "second");
+        assert_eq!(state.cursor, state.input.len());
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        )
+        .expect("browse older prompt");
+        assert_eq!(state.input, "first");
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .expect("browse newer prompt");
+        assert_eq!(state.input, "second");
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .expect("restore draft");
+        assert_eq!(state.input, "draft界");
+        assert_eq!(state.cursor, "draft".len());
+    }
+
+    #[test]
+    fn prompt_history_omits_empty_and_adjacent_duplicate_prompts() {
+        let mut state = UiState::default();
+        add_prompt_history(&mut state, "");
+        add_prompt_history(&mut state, "same");
+        add_prompt_history(&mut state, "same");
+        add_prompt_history(&mut state, "different");
+        add_prompt_history(&mut state, "same");
+
+        assert_eq!(state.prompt_history, ["same", "different", "same"]);
+    }
+
+    #[test]
+    fn slash_popup_navigation_takes_priority_over_prompt_history() {
+        let mut state = UiState {
+            input: "/".to_owned(),
+            cursor: 1,
+            ..UiState::default()
+        };
+        add_prompt_history(&mut state, "previous prompt");
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        )
+        .expect("navigate slash popup");
+
+        assert_eq!(state.input, "/");
+        assert_eq!(state.slash_selection, slash_suggestions(&state).len() - 1);
+        assert_eq!(state.history_position, None);
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        )
+        .expect("navigate slash popup down");
+        assert_eq!(state.slash_selection, 0);
+        assert_eq!(state.input, "/");
+        assert_eq!(state.history_position, None);
+    }
+
+    #[test]
+    fn history_keys_do_not_replace_a_multiline_draft() {
+        let mut state = UiState {
+            input: "first line\nsecond line".to_owned(),
+            cursor: 5,
+            ..UiState::default()
+        };
+        add_prompt_history(&mut state, "previous prompt");
+
+        handle_key(
+            &mut state,
+            event::KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
+        )
+        .expect("preserve multiline draft");
+
+        assert_eq!(state.input, "first line\nsecond line");
+        assert_eq!(state.cursor, 5);
+        assert_eq!(state.history_position, None);
     }
 
     #[test]
@@ -669,6 +857,22 @@ mod tests {
                 .map(|command| command.name)
                 .collect::<Vec<_>>(),
             ["worktree remove", "worktree return"]
+        );
+    }
+
+    #[test]
+    fn slash_popup_suggests_effort_command() {
+        let state = UiState {
+            input: "/eff".to_owned(),
+            cursor: 4,
+            ..UiState::default()
+        };
+        assert_eq!(
+            slash_suggestions(&state)
+                .iter()
+                .map(|command| command.name)
+                .collect::<Vec<_>>(),
+            ["effort"]
         );
     }
 

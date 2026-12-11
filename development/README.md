@@ -13,6 +13,8 @@ From this directory, copy `config.example.toml` to `config.toml` and set:
 api_key = "your-provider-api-key"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+# Optional; supported values are none, minimal, low, medium, high, and xhigh.
+# reasoning_effort = "medium"
 ```
 
 Keep `config.toml` private; it is excluded by `.gitignore`. `base_url` should
@@ -34,12 +36,22 @@ Use `cargo run -- --config /path/to/config.toml` to load a different config
 (for `exec`, place `--config` before `exec`). Inside the app, type a message
 and press Enter. Responses stream into the
 transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`,
+`/effort [none|minimal|low|medium|high|xhigh|off]`,
 `/files [path]`, `/search <text>`, and `/quit` are local commands. The
 equivalent `files` and `search` CLI subcommands do not require API
 configuration. Type `/` to open the filtered slash-command picker; use Up/Down
 or PageUp/PageDown to select, Enter to run or complete a command, Tab to insert
 the selected command, and Esc to dismiss the picker without losing the draft.
-PageUp/PageDown continue to scroll the transcript when the picker is closed.
+PageUp/PageDown continue to scroll the transcript when the picker is closed;
+Up/Down browse recent prompts when the picker is closed and the draft is
+single-line. Prompt history is kept in memory only.
+`/effort` displays the current setting. Set it to `none`, `minimal`, `low`,
+`medium`, `high`, or `xhigh`; use `off` to omit the `reasoning_effort` field.
+The option is only sent when set; providers that do not support it can leave it
+unset in configuration. The model may also propose up to four independent
+`delegate_tasks` for parallel analysis. Review the task prompts and approve
+before the extra model requests run; those read-only subagents receive only
+their supplied prompts and cannot inspect workspace files or call tools.
 `/watch <file>` polls a workspace file for changes until
 `/unwatch` is entered. `/worktrees` lists Git worktrees; `/worktree add <name>`
 proposes a detached worktree under `.agent-worktrees/<name>` and requires

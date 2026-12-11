@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod provider;
 mod sessions;
+mod subagents;
 mod tools;
 mod ui;
 #[cfg(target_os = "windows")]

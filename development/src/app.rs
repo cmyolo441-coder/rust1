@@ -17,6 +17,10 @@ use tokio::sync::mpsc;
 enum ModelEvent {
     Delta(String),
     Finished(Result<Vec<ToolCall>, String>),
+    SubagentsFinished {
+        tool_call_id: String,
+        result: Result<String, String>,
+    },
     CommandFinished {
         tool_call_id: Option<String>,
         result: Result<String, String>,
@@ -29,6 +33,7 @@ enum ApprovedOperation {
     SearchFiles { path: String, query: String },
     WriteFile(String),
     DeleteFile,
+    DelegateTasks(Vec<crate::subagents::SubagentTask>),
     RunCommand { program: String, args: Vec<String> },
     RunRust(String),
 }
@@ -76,6 +81,15 @@ impl PendingApproval {
             ApprovedOperation::DeleteFile => {
                 format!("Delete this workspace file permanently?\n{}", self.path)
             }
+            ApprovedOperation::DelegateTasks(tasks) => format!(
+                "Run {} read-only model subagents in parallel?\n\n{}",
+                tasks.len(),
+                tasks
+                    .iter()
+                    .map(|task| format!("{}: {}", task.id, task.prompt))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            ),
             ApprovedOperation::RunCommand { program, args } => {
                 format!(
                     "Model requests command execution:\n{} {}",
@@ -133,6 +147,40 @@ impl FileWatch {
     }
 }
 
+fn apply_effort_command(config: &mut AppConfig, command: &str) -> Option<String> {
+    let argument = if command == "/effort" {
+        None
+    } else {
+        let suffix = command.strip_prefix("/effort")?;
+        if !suffix.starts_with(char::is_whitespace) {
+            return None;
+        }
+        Some(suffix.trim())
+    };
+
+    match argument {
+        None => Some(format!(
+            "Current reasoning effort: {}.",
+            config.reasoning_effort.as_deref().unwrap_or("off")
+        )),
+        Some("") => Some("Usage: /effort <none|minimal|low|medium|high|xhigh|off>".to_owned()),
+        Some(value) => match AppConfig::parse_reasoning_effort(value) {
+            Ok(Some(effort)) => {
+                config.reasoning_effort = Some(effort.clone());
+                Some(format!("Reasoning effort set to {effort}."))
+            }
+            Ok(None) => {
+                config.reasoning_effort = None;
+                Some("Reasoning effort disabled.".to_owned())
+            }
+            Err(_) => Some(
+                "Invalid reasoning effort. Use none, minimal, low, medium, high, xhigh, or off."
+                    .to_owned(),
+            ),
+        },
+    }
+}
+
 #[derive(Deserialize)]
 struct ReadFileArguments {
     path: String,
@@ -176,6 +224,19 @@ struct RunCommandArguments {
 #[derive(Deserialize)]
 struct RunRustArguments {
     code: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateTasksArguments {
+    tasks: Vec<DelegateTaskArguments>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DelegateTaskArguments {
+    id: String,
+    prompt: String,
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
@@ -289,6 +350,38 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             continue_after_tool_actions(&mut state, &context)?;
                         }
                     }
+                    ModelEvent::SubagentsFinished {
+                        tool_call_id,
+                        result,
+                    } => {
+                        request_in_flight = false;
+                        match result {
+                            Ok(output) => {
+                                messages.push(ChatMessage::tool_result(tool_call_id, output));
+                                ui.status = "Read-only subagents completed.".to_owned();
+                            }
+                            Err(error) => {
+                                messages.push(ChatMessage::tool_result(
+                                    tool_call_id,
+                                    format!("Subagent execution failed: {error}"),
+                                ));
+                                ui.status = format!("Subagent execution failed: {error}");
+                            }
+                        }
+                        let mut state = TurnState {
+                            pending_approval: &mut pending_approval,
+                            queued_tool_calls: &mut queued_tool_calls,
+                            messages: &mut messages,
+                            ui: &mut ui,
+                            request_in_flight: &mut request_in_flight,
+                        };
+                        let context = AgentContext {
+                            client: &client,
+                            config: &config,
+                            event_tx: &event_tx,
+                        };
+                        continue_after_tool_actions(&mut state, &context)?;
+                    }
                 }
             }
 
@@ -370,7 +463,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /sessions; /session save|load <name>; /read <path>; /write <path>; /delete <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /sessions; /session save|load <name>; /read <path>; /write <path>; /delete <path>; /approve; /deny; /cancel; /model; /effort <none|minimal|low|medium|high|xhigh|off>; /clear; /quit".to_owned();
                             }
                             "/sessions" => match crate::sessions::list(&std::env::current_dir()?) {
                                 Ok(sessions) if sessions.is_empty() => {
@@ -666,6 +759,14 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             "/model" => {
                                 ui.status = format!("Current model: {}", config.model);
                             }
+                            "/effort" => {
+                                ui.status = apply_effort_command(&mut config, &prompt)
+                                    .expect("effort command is recognized");
+                            }
+                            _ if prompt.starts_with("/effort ") => {
+                                ui.status = apply_effort_command(&mut config, &prompt)
+                                    .expect("effort command is recognized");
+                            }
                             _ if prompt.starts_with("/model ") => {
                                 let model = prompt["/model ".len()..].trim();
                                 if model.is_empty() {
@@ -839,6 +940,42 @@ fn prepare_next_approval(
                     Err(error) => messages.push(ChatMessage::tool_result(
                         call.id,
                         format!("File deletion request rejected: {error:#}"),
+                    )),
+                }
+            }
+            "delegate_tasks" => {
+                let arguments: DelegateTasksArguments = match serde_json::from_str(&call.arguments)
+                {
+                    Ok(arguments) => arguments,
+                    Err(error) => {
+                        messages.push(ChatMessage::tool_result(
+                            call.id,
+                            format!("Invalid delegate_tasks arguments: {error}"),
+                        ));
+                        continue;
+                    }
+                };
+                let tasks = arguments
+                    .tasks
+                    .into_iter()
+                    .map(|task| crate::subagents::SubagentTask {
+                        id: task.id,
+                        prompt: task.prompt,
+                    })
+                    .collect::<Vec<_>>();
+                match crate::subagents::validate_tasks(&tasks) {
+                    Ok(()) => {
+                        *pending_approval = Some(PendingApproval {
+                            tool_call_id: Some(call.id),
+                            path: format!("{} parallel read-only subagents", tasks.len()),
+                            operation: ApprovedOperation::DelegateTasks(tasks),
+                        });
+                        ui.status = "Model requests parallel read-only subagents. Review their tasks, then /approve or /deny.".to_owned();
+                        return Ok(false);
+                    }
+                    Err(error) => messages.push(ChatMessage::tool_result(
+                        call.id,
+                        format!("Subagent request rejected: {error:#}"),
                     )),
                 }
             }
@@ -1069,6 +1206,31 @@ fn approve_pending_action(
         });
         return Ok(());
     }
+    if let ApprovedOperation::DelegateTasks(tasks) = &approval.operation {
+        let Some(tool_call_id) = tool_call_id else {
+            bail!("Subagent delegation must originate from a model tool request");
+        };
+        *state.request_in_flight = true;
+        state.ui.status = format!(
+            "Running {} approved read-only subagents in parallel...",
+            tasks.len()
+        );
+        let tasks = tasks.clone();
+        let client = context.client.clone();
+        let config = context.config.clone();
+        let event_tx = context.event_tx.clone();
+        tokio::spawn(async move {
+            let result = crate::subagents::run_parallel(&client, &config, &tasks)
+                .await
+                .map(|outcomes| format_subagent_outcomes(&outcomes))
+                .map_err(|error| format!("{error:#}"));
+            let _ = event_tx.send(ModelEvent::SubagentsFinished {
+                tool_call_id,
+                result,
+            });
+        });
+        return Ok(());
+    }
     let result = match approval.operation {
         ApprovedOperation::ReadFile => crate::tools::read_text_file(&workspace, &approval.path),
         ApprovedOperation::ListFiles(path) => crate::tools::list_files(&workspace, &path),
@@ -1081,6 +1243,9 @@ fn approve_pending_action(
         }
         ApprovedOperation::DeleteFile => crate::tools::delete_file(&workspace, &approval.path)
             .map(|path| format!("File deleted: {}", path.display())),
+        ApprovedOperation::DelegateTasks(_) => {
+            unreachable!("subagent requests are handled asynchronously above")
+        }
         ApprovedOperation::RunCommand { .. } => {
             unreachable!("run commands are handled asynchronously above")
         }
@@ -1193,10 +1358,129 @@ fn start_followup_turn(
     });
 }
 
+fn format_subagent_outcomes(outcomes: &[crate::subagents::SubagentOutcome]) -> String {
+    let mut result = String::from(
+        "Parallel subagent results (read-only, based only on each supplied prompt; verify before acting):",
+    );
+    for outcome in outcomes {
+        match outcome {
+            crate::subagents::SubagentOutcome::Completed { id, response } => {
+                result.push_str(&format!("\n\n[{id}]\n{response}"));
+            }
+            crate::subagents::SubagentOutcome::Failed { id, error } => {
+                result.push_str(&format!("\n\n[{id}] failed: {error}"));
+            }
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn effort_command_shows_updates_and_disables_current_level() {
+        let mut config = AppConfig {
+            api_key: "secret".to_owned(),
+            base_url: "https://example.com/v1".to_owned(),
+            model: "model-a".to_owned(),
+            reasoning_effort: None,
+        };
+
+        assert_eq!(
+            apply_effort_command(&mut config, "/effort").as_deref(),
+            Some("Current reasoning effort: off.")
+        );
+        assert_eq!(
+            apply_effort_command(&mut config, "/effort medium").as_deref(),
+            Some("Reasoning effort set to medium.")
+        );
+        assert_eq!(config.reasoning_effort.as_deref(), Some("medium"));
+        assert!(
+            apply_effort_command(&mut config, "/effort ultra")
+                .expect("invalid command status")
+                .contains("Invalid")
+        );
+        assert_eq!(config.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(
+            apply_effort_command(&mut config, "/effort none").as_deref(),
+            Some("Reasoning effort set to none.")
+        );
+        assert_eq!(config.reasoning_effort.as_deref(), Some("none"));
+        assert_eq!(
+            apply_effort_command(&mut config, "/effort off").as_deref(),
+            Some("Reasoning effort disabled.")
+        );
+        assert_eq!(config.reasoning_effort, None);
+        assert!(apply_effort_command(&mut config, "/effortful").is_none());
+    }
+
+    #[test]
+    fn model_subagent_requests_wait_for_user_approval() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let call = ToolCall {
+            id: "call_agents".to_owned(),
+            name: "delegate_tasks".to_owned(),
+            arguments: r#"{"tasks":[{"id":"api","prompt":"Analyze the provider API"},{"id":"tests","prompt":"Review test gaps"}]}"#
+                .to_owned(),
+        };
+        let mut queued = VecDeque::from([call]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            !prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("valid delegation request")
+        );
+        assert!(matches!(
+            pending.as_ref().map(|approval| &approval.operation),
+            Some(ApprovedOperation::DelegateTasks(tasks)) if tasks.len() == 2
+        ));
+        let preview = pending.as_ref().expect("pending approval").preview();
+        assert!(preview.contains("Analyze the provider API"));
+        assert!(preview.contains("read-only"));
+        assert!(ui.status.contains("Review their tasks"));
+        assert!(ui.status.contains("/approve or /deny"));
+        assert!(messages.is_empty());
+    }
+
+    #[test]
+    fn invalid_subagent_requests_are_rejected_without_approval() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let call = ToolCall {
+            id: "call_agents_invalid".to_owned(),
+            name: "delegate_tasks".to_owned(),
+            arguments: r#"{"tasks":[{"id":"same","prompt":"One"},{"id":"same","prompt":"Two"}]}"#
+                .to_owned(),
+        };
+        let mut queued = VecDeque::from([call]);
+        let mut pending = None;
+        let mut messages = Vec::new();
+        let mut ui = ui::UiState::default();
+
+        assert!(
+            prepare_next_approval(
+                &mut queued,
+                &mut pending,
+                &mut messages,
+                &mut ui,
+                workspace.path(),
+            )
+            .expect("invalid delegation becomes tool result")
+        );
+        assert!(pending.is_none());
+        assert_eq!(messages[0].role, "tool");
+        assert!(messages[0].content.contains("unique"));
+    }
 
     #[test]
     fn model_file_write_waits_for_explicit_approval() {

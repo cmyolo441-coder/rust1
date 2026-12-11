@@ -90,6 +90,8 @@ struct ChatRequest<'a> {
     model: &'a str,
     messages: Vec<ChatMessage>,
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ToolDefinition>,
 }
@@ -118,23 +120,14 @@ pub async fn stream(
     let mut request_messages = Vec::with_capacity(messages.len() + 1);
     request_messages.push(ChatMessage::new(
         "system",
-        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Only request file deletion when the user explicitly asks for it. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
+        "You are a coding assistant. Explain code clearly. You may request workspace file listing, text search, or reads, and propose exact-text patches or file replacements using the available tools. Only request file deletion when the user explicitly asks for it. For independent analysis, you may propose up to four parallel read-only subagents using delegate_tasks; each receives only its supplied prompt, has no workspace or tools access, and requires user approval before its separate model request. Treat their results as unverified. Every tool call requires user approval. The run_command tool only accepts the configured allowlist, runs without a shell in a network-isolated workspace sandbox, and also requires approval; do not suggest arbitrary shell commands. The run_rust tool compiles and executes proposed Rust source in the same network-isolated sandbox and requires approval. Never claim a file was changed until the user approved it.",
     ));
     request_messages.extend_from_slice(messages);
 
     let response = client
         .post(config.chat_completions_url())
         .bearer_auth(&config.api_key)
-        .json(&ChatRequest {
-            model: &config.model,
-            messages: request_messages,
-            stream: true,
-            tools: if tools_enabled {
-                tool_definitions()
-            } else {
-                Vec::new()
-            },
-        })
+        .json(&chat_request(config, request_messages, tools_enabled))
         .send()
         .await
         .context("Could not reach the model API")?;
@@ -197,6 +190,24 @@ pub async fn stream(
         bail!("Model API returned an incomplete tool call");
     }
     Ok(tool_calls)
+}
+
+fn chat_request<'a>(
+    config: &'a AppConfig,
+    messages: Vec<ChatMessage>,
+    tools_enabled: bool,
+) -> ChatRequest<'a> {
+    ChatRequest {
+        model: &config.model,
+        messages,
+        stream: true,
+        reasoning_effort: config.reasoning_effort.as_deref(),
+        tools: if tools_enabled {
+            tool_definitions()
+        } else {
+            Vec::new()
+        },
+    }
 }
 
 fn process_sse_line(
@@ -322,6 +333,45 @@ fn tool_definitions() -> Vec<ToolDefinition> {
         ToolDefinition {
             kind: "function",
             function: FunctionDefinition {
+                name: "delegate_tasks",
+                description: "Propose up to four independent read-only analysis tasks to run in parallel. Each subagent sees only its supplied prompt and has no access to workspace files or tools. User approval is required before model requests are sent.",
+                parameters: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "tasks": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": crate::subagents::MAX_SUBAGENTS,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "id": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": crate::subagents::MAX_TASK_ID_BYTES,
+                                        "pattern": "^[A-Za-z0-9_-]+$",
+                                        "description": "Short unique result label."
+                                    },
+                                    "prompt": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": crate::subagents::MAX_PROMPT_BYTES,
+                                        "description": "Self-contained analysis task and necessary context."
+                                    }
+                                },
+                                "required": ["id", "prompt"],
+                                "additionalProperties": false
+                            }
+                        }
+                    },
+                    "required": ["tasks"],
+                    "additionalProperties": false
+                }),
+            },
+        },
+        ToolDefinition {
+            kind: "function",
+            function: FunctionDefinition {
                 name: "list_files",
                 description: "Request permission to list files inside the current workspace.",
                 parameters: serde_json::json!({
@@ -426,6 +476,44 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    #[test]
+    fn serializes_reasoning_effort_only_when_configured() {
+        let mut config = AppConfig {
+            api_key: "secret".to_owned(),
+            base_url: "https://example.com/v1".to_owned(),
+            model: "test-model".to_owned(),
+            reasoning_effort: None,
+        };
+        let messages = vec![ChatMessage::new("user", "hello")];
+
+        let request = serde_json::to_value(chat_request(&config, messages.clone(), false))
+            .expect("serialize request without effort");
+        assert!(request.get("reasoning_effort").is_none());
+        assert!(request.get("tools").is_none());
+
+        config.reasoning_effort = Some("high".to_owned());
+        let request = serde_json::to_value(chat_request(&config, messages, false))
+            .expect("serialize request with effort");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request.get("tools").is_none());
+    }
+
+    #[test]
+    fn exposes_bounded_read_only_subagent_tool() {
+        let definition = tool_definitions()
+            .into_iter()
+            .find(|tool| tool.function.name == "delegate_tasks")
+            .expect("delegation tool");
+        assert_eq!(
+            definition.function.parameters["properties"]["tasks"]["maxItems"],
+            crate::subagents::MAX_SUBAGENTS
+        );
+        assert_eq!(
+            definition.function.parameters["properties"]["tasks"]["items"]["additionalProperties"],
+            false
+        );
+    }
 
     #[test]
     fn forwards_text_deltas_and_detects_stream_end() {
@@ -546,6 +634,7 @@ mod tests {
             api_key: "local-test-key".to_owned(),
             base_url: format!("http://{address}/v1"),
             model: "test-model".to_owned(),
+            reasoning_effort: None,
         };
         let client = Client::new();
         let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();

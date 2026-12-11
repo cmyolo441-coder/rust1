@@ -2,3 +2,5 @@
 api_key = "replace-with-your-api-key"
 base_url = "https://api.openai.com/v1"
 model = "gpt-4o-mini"
+# Optional: none, minimal, low, medium, high, or xhigh. Omit to leave unset.
+# reasoning_effort = "medium"
