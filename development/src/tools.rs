@@ -269,13 +269,13 @@ pub fn validate_workspace_command(program: &str, args: &[String]) -> anyhow::Res
     if !Path::new("/usr/bin/sandbox-exec").is_file() {
         bail!("sandbox-exec is required for sandboxed command execution");
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     bail!("sandboxed commands are not supported on this operating system");
     #[cfg(target_os = "linux")]
     if !Path::new("/usr/bin/bwrap").is_file() && !Path::new("/bin/bwrap").is_file() {
         bail!("Bubblewrap (bwrap) is required for sandboxed command execution");
     }
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     Ok(())
 }
 
@@ -291,6 +291,8 @@ pub fn run_rust_code(workspace: &Path, code: &str) -> anyhow::Result<String> {
     let run_id = format!("{timestamp:x}-{sequence:x}");
     let source_name = format!("run-{run_id}.rs");
     let binary_name = format!("run-{run_id}");
+    #[cfg(target_os = "windows")]
+    let binary_name = format!("{binary_name}.exe");
     let source_path = code_directory.join(&source_name);
     let binary_path = code_directory.join(&binary_name);
     let source_arg = format!(".agent-code/{source_name}");
@@ -392,7 +394,11 @@ pub fn run_workspace_command(
     {
         run_macos_sandboxed_command(workspace, program, args, worktree_name)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_sandbox::run_command(workspace, program, args, worktree_name)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = (workspace, program, args);
         bail!("sandboxed commands are not supported on this operating system")
@@ -790,7 +796,7 @@ fn requested_worktree_name<'a>(program: &str, args: &'a [String]) -> Option<&'a 
     if program != "git"
         || args.len() != 7
         || args[0] != "-c"
-        || args[1] != "core.hooksPath=/dev/null"
+        || args[1] != git_hooks_disabled_path()
         || args[2] != "worktree"
         || args[3] != "add"
         || args[4] != "--detach"
@@ -823,11 +829,29 @@ fn is_managed_rust_compile(program: &str, args: &[String]) -> bool {
     let Some(source_id) = managed_code_name(&args[1], ".agent-code/run-", ".rs") else {
         return false;
     };
-    managed_code_name(&args[3], ".agent-code/run-", "") == Some(source_id)
+    #[cfg(target_os = "windows")]
+    let executable_suffix = ".exe";
+    #[cfg(not(target_os = "windows"))]
+    let executable_suffix = "";
+    managed_code_name(&args[3], ".agent-code/run-", executable_suffix) == Some(source_id)
 }
 
 fn is_managed_rust_binary(program: &str, args: &[String]) -> bool {
-    args.is_empty() && managed_code_name(program, "./.agent-code/run-", "").is_some()
+    #[cfg(target_os = "windows")]
+    let executable_suffix = ".exe";
+    #[cfg(not(target_os = "windows"))]
+    let executable_suffix = "";
+    args.is_empty() && managed_code_name(program, "./.agent-code/run-", executable_suffix).is_some()
+}
+
+#[cfg(target_os = "windows")]
+pub fn git_hooks_disabled_path() -> &'static str {
+    "core.hooksPath=NUL"
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn git_hooks_disabled_path() -> &'static str {
+    "core.hooksPath=/dev/null"
 }
 
 pub fn validate_worktree_name(name: &str) -> anyhow::Result<()> {
@@ -875,7 +899,7 @@ fn prepare_worktree_target(workspace: &Path, name: &str) -> anyhow::Result<()> {
     }
 }
 
-fn find_git_root(workspace: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn find_git_root(workspace: &Path) -> anyhow::Result<PathBuf> {
     workspace
         .ancestors()
         .find(|path| path.join(".git").is_dir())

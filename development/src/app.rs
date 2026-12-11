@@ -440,7 +440,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 let name = prompt["/worktree add ".len()..].trim();
                                 let args = vec![
                                     "-c".to_owned(),
-                                    "core.hooksPath=/dev/null".to_owned(),
+                                    crate::tools::git_hooks_disabled_path().to_owned(),
                                     "worktree".to_owned(),
                                     "add".to_owned(),
                                     "--detach".to_owned(),

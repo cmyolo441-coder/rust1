@@ -3,6 +3,8 @@ mod config;
 mod provider;
 mod tools;
 mod ui;
+#[cfg(target_os = "windows")]
+mod windows_sandbox;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};

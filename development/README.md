@@ -60,9 +60,10 @@ read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
 require approval, and are isolated with Linux Bubblewrap or the macOS
 Seatbelt `sandbox-exec` profile: network is disabled, writes are restricted to
 the workspace (and Git metadata only for an approved worktree creation),
-execution is limited to 30 seconds, output is capped, and child processes are
-in the sandbox process group are stopped when the command exits. Windows command
-execution currently fails closed until a native sandbox backend is available.
+execution is limited to 30 seconds, output is capped, and Unix child processes
+are stopped when the command exits. Windows uses an AppContainer with no network
+capabilities, temporary workspace ACL grants, and a kill-on-close Job Object;
+its native runtime tests still need to run on a Windows host.
 `run_rust` compiles a proposed Rust program with `rustc` and executes it in
 the same sandbox; temporary source and executable files are removed after the
 run. No general-purpose model-directed networking, authentication, or
@@ -75,6 +76,6 @@ streaming compatible-model API calls, bounded workspace listing/search,
 user-approved exact-text patches and atomic file replacement, and an
 approval-gated allowlisted command runner and sandboxed Rust code mode.
 macOS Seatbelt isolation is included but requires validation on a macOS host.
-Windows sandboxing, MCP/ACP, skills/hooks, provider harnesses, session
-persistence, worktree removal/switching, and broader tool coverage are not
-implemented yet.
+Windows AppContainer isolation is implemented but requires native validation.
+MCP/ACP, skills/hooks, provider harnesses, session persistence, worktree
+removal/switching, and broader tool coverage are not implemented yet.
