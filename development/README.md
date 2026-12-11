@@ -33,7 +33,8 @@ and press Enter. Responses stream into the
 transcript as they arrive. `/help`, `/clear`, `/status`, `/model <name>`,
 `/files [path]`, `/search <text>`, and `/quit` are local commands. The
 equivalent `files` and `search` CLI subcommands do not require API
-configuration. `/read <relative-path>` explicitly loads a UTF-8
+configuration. `/watch <file>` polls a workspace file for changes until
+`/unwatch` is entered. `/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
 context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
@@ -64,5 +65,5 @@ streaming compatible-model API calls, bounded workspace listing/search,
 user-approved exact-text patches and atomic file replacement, and an
 approval-gated allowlisted command runner with Linux Bubblewrap isolation.
 macOS Seatbelt and Windows sandbox backends, MCP/ACP, skills/hooks, provider
-harnesses, session persistence, file watching, and broader tool coverage are
-not implemented yet.
+harnesses, session persistence, worktree management, and broader tool coverage
+are not implemented yet.

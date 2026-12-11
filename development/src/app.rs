@@ -6,7 +6,12 @@ use crate::{
 use anyhow::{Context, bail};
 use reqwest::Client;
 use serde::Deserialize;
-use std::{collections::VecDeque, path::Path};
+use std::{
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
+};
 use tokio::sync::mpsc;
 
 enum ModelEvent {
@@ -30,6 +35,11 @@ struct PendingApproval {
     tool_call_id: Option<String>,
     path: String,
     operation: ApprovedOperation,
+}
+
+struct FileWatch {
+    path: PathBuf,
+    modified: Option<SystemTime>,
 }
 
 struct AgentContext<'a> {
@@ -68,6 +78,49 @@ impl PendingApproval {
                     args.join(" ")
                 )
             }
+        }
+    }
+}
+
+impl FileWatch {
+    fn new(workspace: &Path, requested_path: &str) -> anyhow::Result<Self> {
+        let path = crate::tools::validate_directory_target(workspace, requested_path)?;
+        if !path.is_file() {
+            bail!("watch currently supports a single file");
+        }
+        let modified = Some(
+            fs::metadata(&path)
+                .context("Could not inspect watched file")?
+                .modified()
+                .context("Could not read watched file modification time")?,
+        );
+        Ok(Self { path, modified })
+    }
+
+    fn poll(&mut self) -> anyhow::Result<Option<String>> {
+        let modified = match fs::metadata(&self.path) {
+            Ok(metadata) => Some(
+                metadata
+                    .modified()
+                    .context("Could not read watched file modification time")?,
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("Could not inspect watched file"),
+        };
+        if modified == self.modified {
+            return Ok(None);
+        }
+        self.modified = modified;
+        if self.modified.is_some() {
+            Ok(Some(format!(
+                "Watched file changed: {}",
+                self.path.display()
+            )))
+        } else {
+            Ok(Some(format!(
+                "Watched file was removed: {}",
+                self.path.display()
+            )))
         }
     }
 }
@@ -120,6 +173,8 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     let mut write_target: Option<String> = None;
     let mut pending_approval: Option<PendingApproval> = None;
     let mut queued_tool_calls = VecDeque::new();
+    let mut file_watch: Option<FileWatch> = None;
+    let mut last_watch_poll = Instant::now();
 
     ui::with_terminal(|terminal| {
         loop {
@@ -203,6 +258,20 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                 }
             }
 
+            if last_watch_poll.elapsed() >= Duration::from_secs(1) {
+                last_watch_poll = Instant::now();
+                if let Some(watch) = &mut file_watch {
+                    match watch.poll() {
+                        Ok(Some(status)) => ui.status = status,
+                        Ok(None) => {}
+                        Err(error) => {
+                            ui.status = format!("Could not watch file: {error:#}");
+                            file_watch = None;
+                        }
+                    }
+                }
+            }
+
             ui.messages.clone_from(&messages);
             if let Some(approval) = &pending_approval {
                 ui.messages
@@ -267,7 +336,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
                             }
                             "/files" => {
                                 match crate::tools::list_files(&std::env::current_dir()?, ".") {
@@ -318,6 +387,25 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                     }
                                     Err(error) => {
                                         ui.status = format!("Could not search files: {error:#}");
+                                    }
+                                }
+                            }
+                            "/unwatch" => {
+                                file_watch = None;
+                                ui.status = "File watch stopped.".to_owned();
+                            }
+                            "/watch" => {
+                                ui.status = "Usage: /watch <workspace-relative-file>".to_owned();
+                            }
+                            _ if prompt.starts_with("/watch ") => {
+                                let path = prompt["/watch ".len()..].trim();
+                                match FileWatch::new(&std::env::current_dir()?, path) {
+                                    Ok(watch) => {
+                                        file_watch = Some(watch);
+                                        ui.status = format!("Watching {path} for changes.");
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not watch file: {error:#}");
                                     }
                                 }
                             }
@@ -961,5 +1049,23 @@ mod tests {
                 .content
                 .contains("execution policy")
         );
+    }
+
+    #[test]
+    fn file_watch_reports_removal_once() {
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let target = workspace.path().join("watched.rs");
+        fs::write(&target, "fn main() {}\n").expect("write fixture");
+        let mut watch = FileWatch::new(workspace.path(), "watched.rs").expect("watch file");
+        assert!(watch.poll().expect("unchanged file").is_none());
+        fs::remove_file(&target).expect("remove watched file");
+        assert!(
+            watch
+                .poll()
+                .expect("removed file transition")
+                .expect("removal notification")
+                .contains("was removed")
+        );
+        assert!(watch.poll().expect("still removed").is_none());
     }
 }
