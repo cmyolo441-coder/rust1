@@ -318,9 +318,16 @@ pub fn run_rust_code(workspace: &Path, code: &str) -> anyhow::Result<String> {
         .create_new(true)
         .open(&source_path)
         .context("Could not create temporary Rust source")?;
-    source
-        .write_all(code.as_bytes())
-        .context("Could not write temporary Rust source")?;
+    if let Err(error) = source.write_all(code.as_bytes()) {
+        drop(source);
+        let error = anyhow::Error::new(error).context("Could not write temporary Rust source");
+        return match cleanup_rust_artifacts(&source_path, &binary_path) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) => Err(error.context(format!(
+                "Temporary Rust artifact cleanup also failed: {cleanup_error:#}"
+            ))),
+        };
+    }
     drop(source);
 
     let execution = (|| {
@@ -331,11 +338,26 @@ pub fn run_rust_code(workspace: &Path, code: &str) -> anyhow::Result<String> {
         run_workspace_command(&workspace, &run_arg, &[])
     })();
 
-    fs::remove_file(&source_path).context("Could not remove temporary Rust source")?;
-    if binary_path.exists() {
-        fs::remove_file(&binary_path).context("Could not remove temporary Rust executable")?;
+    let cleanup = cleanup_rust_artifacts(&source_path, &binary_path);
+    match (execution, cleanup) {
+        (Ok(output), Ok(())) => Ok(output),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(error), Err(cleanup_error)) => Err(error.context(format!(
+            "Temporary Rust artifact cleanup also failed: {cleanup_error:#}"
+        ))),
     }
-    execution
+}
+
+fn cleanup_rust_artifacts(source_path: &Path, binary_path: &Path) -> anyhow::Result<()> {
+    let remove_if_present = |path: &Path, description: &str| match fs::symlink_metadata(path) {
+        Ok(_) => fs::remove_file(path).with_context(|| format!("Could not remove {description}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Could not inspect {description}")),
+    };
+    let source_cleanup = remove_if_present(source_path, "temporary Rust source");
+    let binary_cleanup = remove_if_present(binary_path, "temporary Rust executable");
+    source_cleanup.and(binary_cleanup)
 }
 
 pub fn validate_rust_code(code: &str) -> anyhow::Result<()> {
@@ -1169,6 +1191,17 @@ mod tests {
                 .count(),
             0,
             "temporary source and binary should be removed"
+        );
+
+        let compile_error =
+            run_rust_code(&workspace, "fn main( {").expect("return compiler diagnostics");
+        assert!(compile_error.contains("Exit status: 1"), "{compile_error}");
+        assert_eq!(
+            fs::read_dir(workspace.join(".agent-code"))
+                .expect("code-mode directory")
+                .count(),
+            0,
+            "compile failures should also remove temporary files"
         );
     }
 
