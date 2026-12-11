@@ -1,25 +1,45 @@
 # Interpreter-RS
 
-A small, Rust-only terminal coding assistant. It talks to an OpenAI-compatible
-Chat Completions endpoint and keeps the conversation in the terminal session.
+A small, Rust-only terminal coding assistant. It supports OpenAI-compatible
+Chat Completions and Responses endpoints and keeps the conversation in the terminal session.
 It is a terminal CLI/TUI only; there is no desktop app or account, login, or
 OAuth flow.
 
 ## Configure
 
-From this directory, copy `config.example.toml` to `config.toml` and set:
+Set credentials with `OPENROUTER_API_KEY`; never put a live key in source code
+or a downloaded binary. Optional environment overrides are
+`OPENROUTER_BASE_URL`, `AI_AGENT_MODEL`, and `AI_AGENT_API_MODE` (`responses` or
+`chat_completions`). These override corresponding values in `config.toml`.
+Without a config file, the app defaults to OpenRouter's Responses API and
+`meta/muse-ember-1.1:free`; a key is still required. For TOML configuration,
+copy `config.example.toml` to `config.toml` and set:
 
 ```toml
 api_key = "your-provider-api-key"
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
+base_url = "https://openrouter.ai/api/v1"
+model = "meta/muse-ember-1.1:free"
+api_mode = "responses"
 # Optional; supported values are none, minimal, low, medium, high, and xhigh.
 # reasoning_effort = "medium"
 ```
 
-Keep `config.toml` private; it is excluded by `.gitignore`. `base_url` should
-be the API base URL (usually ending in `/v1`), not the full
-`/chat/completions` endpoint.
+Keep `config.toml` private; it is excluded by `.gitignore`. `api_mode` can be
+`responses` or `chat_completions`. `base_url` is the API base URL (usually
+ending in `/v1`), not the full endpoint URL.
+
+## Install a release binary
+
+On Linux or macOS, install the latest published release with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/cmyolo441-coder/rust1/main/development/install.sh | sh
+```
+
+The installer places `interpreter-rs` in `~/.local/bin`. Ensure that directory
+is on your `PATH`, then export `OPENROUTER_API_KEY` in your shell and run
+`interpreter-rs`. The release binary contains no API key. To build locally,
+run `cargo build --release` from this directory.
 
 ## Run
 

@@ -1496,6 +1496,7 @@ mod tests {
             api_key: "secret".to_owned(),
             base_url: "https://example.com/v1".to_owned(),
             model: "model-a".to_owned(),
+            api_mode: crate::config::ApiMode::default(),
             reasoning_effort: None,
         };
 

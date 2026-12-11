@@ -1,4 +1,4 @@
-use crate::config::AppConfig;
+use crate::config::{ApiMode, AppConfig};
 use anyhow::{Context, bail};
 use futures_util::StreamExt;
 use reqwest::Client;
@@ -97,6 +97,17 @@ struct ChatRequest<'a> {
 }
 
 #[derive(Serialize)]
+struct ResponsesRequest<'a> {
+    model: &'a str,
+    input: Vec<serde_json::Value>,
+    stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<serde_json::Value>,
+}
+
+#[derive(Serialize)]
 struct ToolDefinition {
     #[serde(rename = "type")]
     kind: &'static str,
@@ -125,9 +136,16 @@ pub async fn stream(
     request_messages.extend_from_slice(messages);
 
     let response = client
-        .post(config.chat_completions_url())
+        .post(config.request_url())
         .bearer_auth(&config.api_key)
-        .json(&chat_request(config, request_messages, tools_enabled))
+        .json(&match config.api_mode {
+            ApiMode::ChatCompletions => {
+                serde_json::to_value(chat_request(config, request_messages, tools_enabled))?
+            }
+            ApiMode::Responses => {
+                serde_json::to_value(responses_request(config, request_messages, tools_enabled))?
+            }
+        })
         .send()
         .await
         .context("Could not reach the model API")?;
@@ -154,7 +172,18 @@ pub async fn stream(
                 .trim_end_matches('\r')
                 .to_owned();
             pending.drain(..=newline);
-            if process_sse_line(&line, &delta_tx, &mut received_text, &mut partial_calls)? {
+            let finished_line = match config.api_mode {
+                ApiMode::ChatCompletions => {
+                    process_sse_line(&line, &delta_tx, &mut received_text, &mut partial_calls)?
+                }
+                ApiMode::Responses => process_responses_sse_line(
+                    &line,
+                    &delta_tx,
+                    &mut received_text,
+                    &mut partial_calls,
+                )?,
+            };
+            if finished_line {
                 finished = true;
                 break;
             }
@@ -165,12 +194,15 @@ pub async fn stream(
     }
     if !finished && !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
-        process_sse_line(
-            line.trim_end_matches('\r'),
-            &delta_tx,
-            &mut received_text,
-            &mut partial_calls,
-        )?;
+        let line = line.trim_end_matches('\r');
+        match config.api_mode {
+            ApiMode::ChatCompletions => {
+                process_sse_line(line, &delta_tx, &mut received_text, &mut partial_calls)?
+            }
+            ApiMode::Responses => {
+                process_responses_sse_line(line, &delta_tx, &mut received_text, &mut partial_calls)?
+            }
+        };
     }
     let tool_calls = partial_calls
         .into_values()
@@ -190,6 +222,187 @@ pub async fn stream(
         bail!("Model API returned an incomplete tool call");
     }
     Ok(tool_calls)
+}
+
+fn responses_request<'a>(
+    config: &'a AppConfig,
+    messages: Vec<ChatMessage>,
+    tools_enabled: bool,
+) -> ResponsesRequest<'a> {
+    let input = messages
+        .into_iter()
+        .flat_map(|message| {
+            if message.role == "tool" {
+                return vec![serde_json::json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.unwrap_or_default(),
+                    "output": message.content
+                })];
+            }
+
+            let mut items = Vec::new();
+            if !message.content.is_empty() || message.tool_calls.is_none() {
+                items.push(serde_json::json!({
+                    "role": message.role,
+                    "content": message.content
+                }));
+            }
+            if let Some(tool_calls) = message.tool_calls {
+                items.extend(tool_calls.into_iter().map(|call| {
+                    serde_json::json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.function.name,
+                        "arguments": call.function.arguments
+                    })
+                }));
+            }
+            items
+        })
+        .collect();
+    let tools = if tools_enabled {
+        tool_definitions()
+            .into_iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "type": "function",
+                    "name": tool.function.name,
+                    "description": tool.function.description,
+                    "parameters": tool.function.parameters,
+                    "strict": false
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    ResponsesRequest {
+        model: &config.model,
+        input,
+        stream: true,
+        reasoning: config
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| serde_json::json!({"effort": effort})),
+        tools,
+    }
+}
+
+fn process_responses_sse_line(
+    line: &str,
+    delta_tx: &UnboundedSender<String>,
+    received_text: &mut bool,
+    partial_calls: &mut BTreeMap<u64, PartialToolCall>,
+) -> anyhow::Result<bool> {
+    let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
+        return Ok(false);
+    };
+    if data == "[DONE]" {
+        return Ok(true);
+    }
+
+    let event: serde_json::Value =
+        serde_json::from_str(data).context("Model API sent an invalid Responses stream event")?;
+    if let Some(message) = event
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            event
+                .get("response")
+                .and_then(|response| response.get("error"))
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+        })
+    {
+        bail!("Model API stream error: {message}");
+    }
+
+    let event_type = event.get("type").and_then(serde_json::Value::as_str);
+    if event_type == Some("response.output_text.delta") {
+        if let Some(text) = event.get("delta").and_then(serde_json::Value::as_str) {
+            if !text.is_empty() {
+                delta_tx
+                    .send(text.to_owned())
+                    .context("Terminal closed before the response completed")?;
+                *received_text = true;
+            }
+        }
+    }
+
+    if let Some(index) = event
+        .get("output_index")
+        .and_then(serde_json::Value::as_u64)
+    {
+        let item = event.get("item");
+        let is_function = item
+            .and_then(|item| item.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("function_call")
+            || matches!(
+                event_type,
+                Some("response.function_call_arguments.delta")
+                    | Some("response.function_call_arguments.done")
+            );
+        if is_function {
+            let partial = partial_calls.entry(index).or_default();
+            if let Some(item) = item {
+                if let Some(id) = item.get("call_id").and_then(serde_json::Value::as_str) {
+                    partial.id = id.to_owned();
+                }
+                if let Some(name) = item.get("name").and_then(serde_json::Value::as_str) {
+                    partial.name = name.to_owned();
+                }
+                if let Some(arguments) = item.get("arguments").and_then(serde_json::Value::as_str) {
+                    partial.arguments = arguments.to_owned();
+                }
+            }
+            if event_type == Some("response.function_call_arguments.delta") {
+                if let Some(delta) = event.get("delta").and_then(serde_json::Value::as_str) {
+                    partial.arguments.push_str(delta);
+                }
+            } else if event_type == Some("response.function_call_arguments.done") {
+                if let Some(arguments) = event.get("arguments").and_then(serde_json::Value::as_str)
+                {
+                    partial.arguments = arguments.to_owned();
+                }
+            }
+        }
+    }
+
+    if event_type == Some("response.completed") {
+        if let Some(output) = event
+            .get("response")
+            .and_then(|response| response.get("output"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for (index, item) in output.iter().enumerate() {
+                if item.get("type").and_then(serde_json::Value::as_str) != Some("function_call") {
+                    continue;
+                }
+                let partial = partial_calls.entry(index as u64).or_default();
+                partial.id = item
+                    .get("call_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                partial.name = item
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                partial.arguments = item
+                    .get("arguments")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
 }
 
 fn chat_request<'a>(
@@ -494,6 +707,7 @@ mod tests {
             api_key: "secret".to_owned(),
             base_url: "https://example.com/v1".to_owned(),
             model: "test-model".to_owned(),
+            api_mode: ApiMode::ChatCompletions,
             reasoning_effort: None,
         };
         let messages = vec![ChatMessage::new("user", "hello")];
@@ -517,6 +731,48 @@ mod tests {
         ))
         .expect("serialize request with none effort");
         assert_eq!(request["reasoning_effort"], "none");
+    }
+
+    #[test]
+    fn builds_responses_request_with_messages_and_function_tools() {
+        let mut config = AppConfig {
+            api_key: "secret".to_owned(),
+            base_url: "https://example.com/v1".to_owned(),
+            model: "test-model".to_owned(),
+            api_mode: ApiMode::Responses,
+            reasoning_effort: Some("high".to_owned()),
+        };
+        let history = vec![
+            ChatMessage::new("system", "system instructions"),
+            ChatMessage::new("user", "inspect a file"),
+        ];
+        let value = serde_json::to_value(responses_request(&config, history, true))
+            .expect("serialize Responses API request");
+        assert_eq!(value["model"], "test-model");
+        assert_eq!(value["stream"], true);
+        assert_eq!(value["input"][0]["role"], "system");
+        assert_eq!(value["input"][1]["content"], "inspect a file");
+        assert_eq!(value["reasoning"]["effort"], "high");
+        assert_eq!(value["tools"][0]["type"], "function");
+        assert!(value["tools"][0].get("function").is_none());
+
+        config.reasoning_effort = None;
+        let history = vec![
+            ChatMessage::assistant_tool_calls(vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+            }]),
+            ChatMessage::tool_result("call_1".to_owned(), "file contents".to_owned()),
+        ];
+        let value = serde_json::to_value(responses_request(&config, history, false))
+            .expect("serialize Responses API tool history");
+        assert_eq!(value["input"][0]["type"], "function_call");
+        assert_eq!(value["input"][0]["call_id"], "call_1");
+        assert_eq!(value["input"][1]["type"], "function_call_output");
+        assert_eq!(value["input"][1]["output"], "file contents");
+        assert!(value.get("reasoning").is_none());
+        assert!(value.get("tools").is_none());
     }
 
     #[test]
@@ -578,6 +834,62 @@ mod tests {
         .expect_err("provider error must be returned");
 
         assert!(error.to_string().contains("bad request"));
+    }
+
+    #[test]
+    fn parses_responses_text_and_function_call_stream_events() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut received_text = false;
+        let mut partial_calls = BTreeMap::new();
+
+        assert!(
+            !process_responses_sse_line(
+                r#"data: {"type":"response.output_text.delta","delta":"hello"}"#,
+                &tx,
+                &mut received_text,
+                &mut partial_calls,
+            )
+            .unwrap()
+        );
+        assert_eq!(rx.try_recv().unwrap(), "hello");
+        assert!(
+            !process_responses_sse_line(
+                r#"data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":""}}"#,
+                &tx,
+                &mut received_text,
+                &mut partial_calls,
+            )
+            .unwrap()
+        );
+        process_responses_sse_line(
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"path\":"}"#,
+            &tx,
+            &mut received_text,
+            &mut partial_calls,
+        )
+        .unwrap();
+        process_responses_sse_line(
+            r#"data: {"type":"response.function_call_arguments.delta","output_index":1,"delta":"\"src/main.rs\"}"}"#,
+            &tx,
+            &mut received_text,
+            &mut partial_calls,
+        )
+        .unwrap();
+        assert!(
+            process_responses_sse_line(
+                r#"data: {"type":"response.completed","response":{"output":[]}}"#,
+                &tx,
+                &mut received_text,
+                &mut partial_calls,
+            )
+            .unwrap()
+        );
+
+        let call = partial_calls.get(&1).expect("assembled function call");
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.arguments, r#"{"path":"src/main.rs"}"#);
+        assert!(received_text);
     }
 
     #[test]
@@ -658,6 +970,7 @@ mod tests {
             api_key: "local-test-key".to_owned(),
             base_url: format!("http://{address}/v1"),
             model: "test-model".to_owned(),
+            api_mode: ApiMode::ChatCompletions,
             reasoning_effort: None,
         };
         let client = Client::new();
@@ -682,5 +995,87 @@ mod tests {
                 arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn streams_from_the_responses_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock endpoint");
+        let address = listener.local_addr().expect("mock endpoint address");
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept model request");
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).expect("read model request");
+                assert_ne!(count, 0, "client closed before sending the request");
+                request.extend_from_slice(&buffer[..count]);
+                let Some(header_end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n")
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&request[..header_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|value| value.parse::<usize>().ok())
+                    })
+                    .expect("request content length");
+                if request.len() >= header_end + 4 + content_length {
+                    let request = String::from_utf8(request).expect("UTF-8 HTTP request");
+                    assert!(request.starts_with("POST /v1/responses "));
+                    let body: serde_json::Value = serde_json::from_str(
+                        request.split_once("\r\n\r\n").expect("request body").1,
+                    )
+                    .expect("JSON request");
+                    assert_eq!(body["model"], "test-model");
+                    assert_eq!(body["stream"], true);
+                    assert_eq!(body["input"][0]["role"], "system");
+                    assert_eq!(body["input"][1]["role"], "user");
+                    assert_eq!(body["input"][1]["content"], "Hello");
+                    assert_eq!(body["tools"][0]["type"], "function");
+                    break;
+                }
+            }
+            let body = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello from \"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Responses\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n"
+            );
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .expect("write mock response");
+        });
+
+        let config = AppConfig {
+            api_key: "local-test-key".to_owned(),
+            base_url: format!("http://{address}/v1"),
+            model: "test-model".to_owned(),
+            api_mode: ApiMode::Responses,
+            reasoning_effort: None,
+        };
+        let (delta_tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let tool_calls = stream(
+            &Client::new(),
+            &config,
+            &[ChatMessage::new("user", "Hello")],
+            delta_tx,
+            true,
+        )
+        .await
+        .expect("mock Responses API response");
+        server.join().expect("mock server completed");
+
+        assert_eq!(
+            delta_rx.try_recv().expect("first text delta"),
+            "Hello from "
+        );
+        assert_eq!(delta_rx.try_recv().expect("second text delta"), "Responses");
+        assert!(tool_calls.is_empty());
     }
 }
