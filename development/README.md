@@ -30,16 +30,24 @@ ending in `/v1`), not the full endpoint URL.
 
 ## Install a release binary
 
-On Linux or macOS, install the latest published release with:
+After a release binary has been published, install it on Linux or macOS with:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cmyolo441-coder/rust1/main/development/install.sh | sh
 ```
 
 The installer places `interpreter-rs` in `~/.local/bin`. Ensure that directory
-is on your `PATH`, then export `OPENROUTER_API_KEY` in your shell and run
-`interpreter-rs`. The release binary contains no API key. To build locally,
-run `cargo build --release` from this directory.
+is on your `PATH`, then set your own newly generated key in the shell and run
+the app:
+
+```sh
+export OPENROUTER_API_KEY="your-new-openrouter-key"
+interpreter-rs
+```
+
+The release binary contains no API key. Do not commit the key or paste it into
+README/source files. To build locally, run `cargo build --release` from this
+directory.
 
 ## Run
 
