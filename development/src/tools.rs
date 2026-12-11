@@ -1109,8 +1109,16 @@ mod tests {
         assert!(
             validate_workspace_command("sh", &["-c".to_owned(), "echo unsafe".to_owned()]).is_err()
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         assert!(
             validate_workspace_command("git", &["status".to_owned(), "--short".to_owned()]).is_ok()
+        );
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        assert!(
+            validate_workspace_command("git", &["status".to_owned(), "--short".to_owned()])
+                .expect_err("commands must fail closed without an OS sandbox")
+                .to_string()
+                .contains("not supported")
         );
         assert!(validate_workspace_command("cargo", &["run".to_owned()]).is_err());
     }
@@ -1219,7 +1227,7 @@ mod tests {
 
         let output = run_rust_code(
             workspace.path(),
-            "fn main() { std::process::Command::new(\"sleep\").arg(\"8\").spawn().unwrap(); }",
+            "fn main() { use std::os::unix::process::CommandExt; let mut child = std::process::Command::new(\"sleep\"); child.arg(\"8\").process_group(0).spawn().unwrap(); }",
         )
         .expect("run source that starts a background child");
 

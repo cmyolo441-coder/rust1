@@ -1117,6 +1117,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn model_command_requires_approval_and_passes_policy_first() {
         let workspace = tempfile::tempdir().expect("temporary workspace");
