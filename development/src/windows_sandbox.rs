@@ -71,7 +71,7 @@ pub fn run_command(
     workspace: &Path,
     program: &str,
     args: &[String],
-    worktree_name: Option<&str>,
+    worktree_action: Option<crate::tools::WorktreeAction<'_>>,
 ) -> anyhow::Result<String> {
     let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
     let git_root = if program == "git" {
@@ -86,7 +86,7 @@ pub fn run_command(
         git_root.as_deref(),
         &executable,
         program,
-        worktree_name,
+        worktree_action,
     )?;
 
     let mut grants = Vec::new();
@@ -104,7 +104,7 @@ pub fn run_command(
             git_root.as_deref(),
             &executable,
             args,
-            worktree_name,
+            worktree_action,
             app_container_sid.0,
         )
     })();
@@ -124,10 +124,10 @@ fn collect_access_paths(
     git_root: Option<&Path>,
     executable: &Path,
     program: &str,
-    worktree_name: Option<&str>,
+    worktree_action: Option<crate::tools::WorktreeAction<'_>>,
 ) -> anyhow::Result<BTreeMap<PathBuf, AccessRule>> {
     let mut paths = BTreeMap::new();
-    let workspace_writable = program != "git" || worktree_name.is_some();
+    let workspace_writable = program != "git" || worktree_action.is_some();
     add_access_path(
         &mut paths,
         workspace,
@@ -140,15 +140,14 @@ fn collect_access_paths(
     )?;
     if let Some(git_root) = git_root {
         add_access_path(&mut paths, git_root, TOOL_ACCESS, true)?;
-        if let Some(name) = worktree_name {
-            crate::tools::validate_worktree_name(name)?;
-            let git_dir = fs::canonicalize(git_root.join(".git"))
-                .context("Worktree creation requires an in-repository .git directory")?;
-            if !git_dir.starts_with(git_root) || !git_dir.is_dir() {
-                bail!("refusing to write Git metadata outside the repository");
-            }
-            add_access_path(&mut paths, &git_dir, WORKSPACE_ACCESS, true)?;
-        }
+        let metadata = crate::tools::find_git_metadata(git_root)?;
+        let metadata_access = if worktree_action.is_some() {
+            WORKSPACE_ACCESS
+        } else {
+            TOOL_ACCESS
+        };
+        add_access_path(&mut paths, &metadata.git_dir, metadata_access, true)?;
+        add_access_path(&mut paths, &metadata.common_dir, metadata_access, true)?;
     }
     if let Some(parent) = executable.parent() {
         if !is_system_path(parent) {
@@ -463,12 +462,11 @@ fn run_in_app_container(
     git_root: Option<&Path>,
     executable: &Path,
     args: &[String],
-    worktree_name: Option<&str>,
+    worktree_action: Option<crate::tools::WorktreeAction<'_>>,
     app_container_sid: PSID,
 ) -> anyhow::Result<String> {
-    let mut command_args = args.to_vec();
-    if let Some(name) = worktree_name {
-        command_args = vec![
+    let command_args = match worktree_action {
+        Some(crate::tools::WorktreeAction::Add(name)) => vec![
             "-c".to_owned(),
             crate::tools::git_hooks_disabled_path().to_owned(),
             "worktree".to_owned(),
@@ -480,8 +478,20 @@ fn run_in_app_container(
                 .to_string_lossy()
                 .into_owned(),
             "HEAD".to_owned(),
-        ];
-    }
+        ],
+        Some(crate::tools::WorktreeAction::Remove(name)) => vec![
+            "-c".to_owned(),
+            crate::tools::git_hooks_disabled_path().to_owned(),
+            "worktree".to_owned(),
+            "remove".to_owned(),
+            workspace
+                .join(".agent-worktrees")
+                .join(name)
+                .to_string_lossy()
+                .into_owned(),
+        ],
+        None => args.to_vec(),
+    };
     let current_directory = git_root.unwrap_or(workspace);
     let mut command_line = Vec::new();
     push_quoted_arg(&mut command_line, executable.as_os_str())?;

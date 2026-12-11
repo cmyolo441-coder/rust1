@@ -170,6 +170,8 @@ struct RunRustArguments {
 }
 
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
+    let base_workspace =
+        fs::canonicalize(std::env::current_dir()?).context("Could not resolve base workspace")?;
     let client = Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -359,7 +361,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 ui.status = "Conversation cleared.".to_owned();
                             }
                             "/help" => {
-                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add <name>; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
+                                ui.status = "Type a message; /files [path]; /search <text>; /watch <file>; /unwatch; /worktrees; /worktree add|remove|switch <name>; /worktree return; /read <path>; /write <path>; /approve; /deny; /cancel; /model; /clear; /quit".to_owned();
                             }
                             "/files" => {
                                 match crate::tools::list_files(&std::env::current_dir()?, ".") {
@@ -419,7 +421,7 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                             }
                             "/worktrees" => {
                                 match crate::tools::run_workspace_command(
-                                    &std::env::current_dir()?,
+                                    &base_workspace,
                                     "git",
                                     &[
                                         "worktree".to_owned(),
@@ -437,6 +439,12 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                 }
                             }
                             _ if prompt.starts_with("/worktree add ") => {
+                                if fs::canonicalize(std::env::current_dir()?)? != base_workspace {
+                                    ui.status =
+                                        "Return to the base workspace before adding a worktree."
+                                            .to_owned();
+                                    continue;
+                                }
                                 let name = prompt["/worktree add ".len()..].trim();
                                 let args = vec![
                                     "-c".to_owned(),
@@ -466,8 +474,70 @@ pub async fn run(config: AppConfig) -> anyhow::Result<()> {
                                     }
                                 }
                             }
+                            _ if prompt.starts_with("/worktree remove ") => {
+                                if fs::canonicalize(std::env::current_dir()?)? != base_workspace {
+                                    ui.status =
+                                        "Return to the base workspace before removing a worktree."
+                                            .to_owned();
+                                    continue;
+                                }
+                                let name = prompt["/worktree remove ".len()..].trim();
+                                let args = vec![
+                                    "-c".to_owned(),
+                                    crate::tools::git_hooks_disabled_path().to_owned(),
+                                    "worktree".to_owned(),
+                                    "remove".to_owned(),
+                                    format!(".agent-worktrees/{name}"),
+                                ];
+                                match crate::tools::validate_workspace_command("git", &args) {
+                                    Ok(()) => {
+                                        pending_approval = Some(PendingApproval {
+                                            tool_call_id: None,
+                                            path: format!(".agent-worktrees/{name}"),
+                                            operation: ApprovedOperation::RunCommand {
+                                                program: "git".to_owned(),
+                                                args,
+                                            },
+                                        });
+                                        ui.status = format!(
+                                            "Pending removal of worktree {name}; Git refuses removal when it has uncommitted changes. Type /approve or /deny."
+                                        );
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Invalid worktree name: {error:#}");
+                                    }
+                                }
+                            }
+                            _ if prompt.starts_with("/worktree switch ") => {
+                                let name = prompt["/worktree switch ".len()..].trim();
+                                match crate::tools::resolve_managed_worktree(&base_workspace, name)
+                                {
+                                    Ok(path) => {
+                                        std::env::set_current_dir(&path).with_context(|| {
+                                            format!(
+                                                "Could not switch to worktree {}",
+                                                path.display()
+                                            )
+                                        })?;
+                                        file_watch = None;
+                                        ui.status = format!(
+                                            "Active workspace switched to {}.",
+                                            path.display()
+                                        );
+                                    }
+                                    Err(error) => {
+                                        ui.status = format!("Could not switch worktree: {error:#}");
+                                    }
+                                }
+                            }
+                            "/worktree return" => {
+                                std::env::set_current_dir(&base_workspace)
+                                    .context("Could not return to base workspace")?;
+                                file_watch = None;
+                                ui.status = "Returned to the base workspace.".to_owned();
+                            }
                             "/worktree" => {
-                                ui.status = "Usage: /worktrees or /worktree add <name>".to_owned();
+                                ui.status = "Usage: /worktrees; /worktree add <name>; /worktree remove <name>; /worktree switch <name>; /worktree return".to_owned();
                             }
                             "/watch" => {
                                 ui.status = "Usage: /watch <workspace-relative-file>".to_owned();

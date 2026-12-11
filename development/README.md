@@ -2,7 +2,8 @@
 
 A small, Rust-only terminal coding assistant. It talks to an OpenAI-compatible
 Chat Completions endpoint and keeps the conversation in the terminal session.
-There is no account, login, or OAuth flow.
+It is a terminal CLI/TUI only; there is no desktop app or account, login, or
+OAuth flow.
 
 ## Configure
 
@@ -37,7 +38,12 @@ equivalent `files` and `search` CLI subcommands do not require API
 configuration. `/watch <file>` polls a workspace file for changes until
 `/unwatch` is entered. `/worktrees` lists Git worktrees; `/worktree add <name>`
 proposes a detached worktree under `.agent-worktrees/<name>` and requires
-`/approve`. `/read <relative-path>` explicitly loads a UTF-8
+`/approve`. `/worktree switch <name>` changes the active workspace to a
+registered managed worktree, and `/worktree return` restores the original
+workspace. `/worktree remove <name>` asks for approval and uses Git's normal
+dirty-worktree protection. Add/remove operations are issued from the original
+workspace; use `/worktree return` before managing worktrees after switching.
+`/read <relative-path>` explicitly loads a UTF-8
 file of at most 32 KiB from the process working directory into conversation
 context; it does not read outside that directory. To replace a file, use
 `/write <relative-path>`, enter the complete replacement text, review it, then
@@ -54,12 +60,13 @@ saving.
 `run_command` is not an unrestricted shell. It accepts a small allowlist:
 read-only `git status --short`, `git diff --stat`, `git log -5 --oneline`,
 `git worktree list --porcelain`, or the narrowly scoped
-`git worktree add --detach .agent-worktrees/<name> HEAD`, plus
+`git worktree add --detach .agent-worktrees/<name> HEAD` and
+`git worktree remove .agent-worktrees/<name>`, plus
 `cargo fmt --all -- --check`, `cargo check`, `cargo test`, and
 `cargo clippy --all-targets -- -D warnings`. Commands run without a shell,
 require approval, and are isolated with Linux Bubblewrap or the macOS
 Seatbelt `sandbox-exec` profile: network is disabled, writes are restricted to
-the workspace (and Git metadata only for an approved worktree creation),
+the workspace (and Git metadata only for approved worktree creation/removal),
 execution is limited to 30 seconds, output is capped, and Unix child processes
 are stopped when the command exits. Windows uses an AppContainer with no network
 capabilities, temporary workspace ACL grants, and a kill-on-close Job Object;
@@ -77,5 +84,5 @@ user-approved exact-text patches and atomic file replacement, and an
 approval-gated allowlisted command runner and sandboxed Rust code mode.
 macOS Seatbelt isolation is included but requires validation on a macOS host.
 Windows AppContainer isolation is implemented but requires native validation.
-MCP/ACP, skills/hooks, provider harnesses, session persistence, worktree
-removal/switching, and broader tool coverage are not implemented yet.
+MCP/ACP, skills/hooks, provider harnesses, session persistence, additional
+worktree operations, and broader tool coverage are not implemented yet.

@@ -27,6 +27,17 @@ const MAX_COMMAND_RUNTIME: Duration = Duration::from_secs(30);
 const MAX_COMMAND_OUTPUT_BYTES: usize = 16 * 1024;
 static CODE_RUN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+pub(crate) enum WorktreeAction<'a> {
+    Add(&'a str),
+    Remove(&'a str),
+}
+
+pub(crate) struct GitMetadata {
+    pub git_dir: PathBuf,
+    pub common_dir: PathBuf,
+}
+
 pub fn read_text_file(workspace: &Path, requested_path: &str) -> anyhow::Result<String> {
     let file_path = validate_read_target(workspace, requested_path)?;
     let file = fs::File::open(&file_path).context("Could not open file")?;
@@ -257,12 +268,12 @@ pub fn validate_workspace_command(program: &str, args: &[String]) -> anyhow::Res
             | ("cargo", ["check"])
             | ("cargo", ["test"])
             | ("cargo", ["clippy", "--all-targets", "--", "-D", "warnings"])
-    ) || requested_worktree_name(program, args).is_some()
+    ) || requested_worktree_action(program, args).is_some()
         || is_managed_rust_compile(program, args)
         || is_managed_rust_binary(program, args);
     if !allowed {
         bail!(
-            "command is not in the workspace execution policy; allowed commands are read-only Git status/diff/log/worktree-list, detached worktree creation under .agent-worktrees, and cargo fmt --check, check, test, or clippy"
+            "command is not in the workspace execution policy; allowed commands are read-only Git status/diff/log/worktree-list, managed worktree add/remove under .agent-worktrees, and cargo fmt --check, check, test, or clippy"
         );
     }
     #[cfg(target_os = "macos")]
@@ -382,21 +393,24 @@ pub fn run_workspace_command(
     args: &[String],
 ) -> anyhow::Result<String> {
     validate_workspace_command(program, args)?;
-    let worktree_name = requested_worktree_name(program, args);
-    if let Some(name) = worktree_name {
-        prepare_worktree_target(workspace, name)?;
+    let worktree_action = requested_worktree_action(program, args);
+    if let Some(action) = worktree_action {
+        match action {
+            WorktreeAction::Add(name) => prepare_worktree_target(workspace, name)?,
+            WorktreeAction::Remove(name) => prepare_worktree_removal(workspace, name)?,
+        }
     }
     #[cfg(target_os = "linux")]
     {
-        run_linux_sandboxed_command(workspace, program, args, worktree_name)
+        run_linux_sandboxed_command(workspace, program, args, worktree_action)
     }
     #[cfg(target_os = "macos")]
     {
-        run_macos_sandboxed_command(workspace, program, args, worktree_name)
+        run_macos_sandboxed_command(workspace, program, args, worktree_action)
     }
     #[cfg(target_os = "windows")]
     {
-        crate::windows_sandbox::run_command(workspace, program, args, worktree_name)
+        crate::windows_sandbox::run_command(workspace, program, args, worktree_action)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -410,7 +424,7 @@ fn run_linux_sandboxed_command(
     workspace: &Path,
     program: &str,
     args: &[String],
-    worktree_name: Option<&str>,
+    worktree_action: Option<WorktreeAction<'_>>,
 ) -> anyhow::Result<String> {
     let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
     let git_root = if program == "git" {
@@ -418,6 +432,7 @@ fn run_linux_sandboxed_command(
     } else {
         None
     };
+    let git_metadata = git_root.as_deref().map(find_git_metadata).transpose()?;
     let mut command = Command::new("/usr/bin/bwrap");
     if !Path::new("/usr/bin/bwrap").is_file() {
         command = Command::new("/bin/bwrap");
@@ -446,47 +461,85 @@ fn run_linux_sandboxed_command(
             .args(["--ro-bind"])
             .arg(git_root)
             .args(["/repo"]);
-        if worktree_name.is_some() {
-            let git_dir = fs::canonicalize(git_root.join(".git"))
-                .context("Worktree creation requires an in-repository .git directory")?;
-            if !git_dir.starts_with(git_root) || !git_dir.is_dir() {
-                bail!("refusing to write Git metadata outside the repository");
-            }
-            command.args(["--bind"]).arg(git_dir).args(["/repo/.git"]);
+    }
+    if let Some(metadata) = &git_metadata {
+        command.args(["--dir", "/git"]);
+        if worktree_action.is_some() {
+            command
+                .args(["--bind"])
+                .arg(&metadata.common_dir)
+                .arg("/git");
+        } else {
+            command
+                .args(["--ro-bind"])
+                .arg(&metadata.common_dir)
+                .arg("/git");
         }
     }
-    command
-        .args(["--chdir"])
-        .arg(if git_root.is_some() {
-            "/repo"
-        } else {
-            "/workspace"
-        })
-        .args([
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--tmpfs",
-            "/tmp",
-            "--dir",
-            "/tmp/cargo",
+    command.args([
+        "--chdir",
+        "/workspace",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+    ]);
+    if let Some(metadata) = &git_metadata {
+        add_bubblewrap_host_paths(
+            &mut command,
+            worktree_action.is_some().then_some(workspace.as_path()),
+            Some(metadata.common_dir.as_path()),
+            worktree_action.is_some(),
+        )?;
+    }
+    if let (Some(git_root), Some(metadata)) = (&git_root, &git_metadata) {
+        command.args([
             "--setenv",
-            "HOME",
-            "/tmp",
-            "--setenv",
-            "CARGO_HOME",
-            "/tmp/cargo",
-            "--setenv",
-            "CARGO_NET_OFFLINE",
-            "true",
-            "--setenv",
-            "PATH",
-            "/tmp/cargo/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
-            "--setenv",
-            "GIT_OPTIONAL_LOCKS",
-            "0",
+            "GIT_DIR",
+            metadata
+                .git_dir
+                .to_str()
+                .context("Git metadata path must be valid UTF-8")?,
         ]);
+        command.args([
+            "--setenv",
+            "GIT_COMMON_DIR",
+            metadata
+                .common_dir
+                .to_str()
+                .context("Git metadata path must be valid UTF-8")?,
+        ]);
+        command.args([
+            "--setenv",
+            "GIT_WORK_TREE",
+            if &workspace == git_root {
+                "/workspace"
+            } else {
+                "/repo"
+            },
+        ]);
+    }
+    command.args([
+        "--dir",
+        "/tmp/cargo",
+        "--setenv",
+        "HOME",
+        "/tmp",
+        "--setenv",
+        "CARGO_HOME",
+        "/tmp/cargo",
+        "--setenv",
+        "CARGO_NET_OFFLINE",
+        "true",
+        "--setenv",
+        "PATH",
+        "/tmp/cargo/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin",
+        "--setenv",
+        "GIT_OPTIONAL_LOCKS",
+        "0",
+    ]);
     bind_optional_read_only(&mut command, Path::new("/lib64"), "/lib64");
     bind_optional_read_only(
         &mut command,
@@ -521,21 +574,107 @@ fn run_linux_sandboxed_command(
         command.args(["--setenv", "RUSTUP_HOME", "/tmp/rustup"]);
     }
     command.arg("--").arg(program);
-    if let Some(name) = worktree_name {
-        command.args([
-            "-c".to_owned(),
-            "core.hooksPath=/dev/null".to_owned(),
-            "worktree".to_owned(),
-            "add".to_owned(),
-            "--detach".to_owned(),
-            format!("/workspace/.agent-worktrees/{name}"),
-            "HEAD".to_owned(),
-        ]);
-    } else {
-        command.args(args);
-    }
+    match worktree_action {
+        Some(WorktreeAction::Add(name)) => {
+            command.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+            ]);
+            let target = workspace.join(".agent-worktrees").join(name);
+            command
+                .arg(
+                    target
+                        .to_str()
+                        .context("Worktree path must be valid UTF-8")?,
+                )
+                .arg("HEAD");
+        }
+        Some(WorktreeAction::Remove(name)) => {
+            command.args(["-c", "core.hooksPath=/dev/null", "worktree", "remove"]);
+            let target = workspace.join(".agent-worktrees").join(name);
+            command.arg(
+                target
+                    .to_str()
+                    .context("Worktree path must be valid UTF-8")?,
+            );
+        }
+        None => {
+            command.args(args);
+        }
+    };
 
     run_bounded_command(command)
+}
+
+#[cfg(target_os = "linux")]
+fn add_bubblewrap_host_paths(
+    command: &mut Command,
+    workspace: Option<&Path>,
+    git_metadata: Option<&Path>,
+    writable_git_metadata: bool,
+) -> anyhow::Result<()> {
+    if workspace
+        .is_some_and(|workspace| workspace == Path::new("/") || workspace == Path::new("/tmp"))
+    {
+        bail!("workspace cannot be the filesystem or temporary-directory root");
+    }
+    let paths = [workspace, git_metadata]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let mut directories = Vec::new();
+    for path in &paths {
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Ok(relative_parent) = parent.strip_prefix("/tmp") else {
+            continue;
+        };
+        let mut directory = PathBuf::from("/tmp");
+        for component in relative_parent.components() {
+            directory.push(component);
+            directories.push(directory.clone());
+        }
+        directories.push((*path).to_path_buf());
+    }
+    directories.sort_by_key(|path| path.components().count());
+    directories.dedup();
+    for directory in directories {
+        command.args(["--dir"]).arg(directory);
+    }
+    let mut top_level_directories = paths
+        .iter()
+        .filter_map(|path| {
+            let relative = path.strip_prefix("/tmp").ok()?;
+            relative.components().next().map(|component| {
+                let mut top_level = PathBuf::from("/tmp");
+                top_level.push(component);
+                top_level
+            })
+        })
+        .collect::<Vec<_>>();
+    top_level_directories.sort();
+    top_level_directories.dedup();
+    for directory in top_level_directories {
+        command.args(["--ro-bind"]).arg(&directory).arg(&directory);
+    }
+    if let Some(workspace) = workspace {
+        command.args(["--bind"]).arg(workspace).arg(workspace);
+    }
+    if let Some(git_metadata) = git_metadata {
+        if writable_git_metadata {
+            command.args(["--bind"]).arg(git_metadata).arg(git_metadata);
+        } else {
+            command
+                .args(["--ro-bind"])
+                .arg(git_metadata)
+                .arg(git_metadata);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -543,7 +682,7 @@ fn run_macos_sandboxed_command(
     workspace: &Path,
     program: &str,
     args: &[String],
-    worktree_name: Option<&str>,
+    worktree_action: Option<WorktreeAction<'_>>,
 ) -> anyhow::Result<String> {
     let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
     let git_root = if program == "git" {
@@ -551,6 +690,7 @@ fn run_macos_sandboxed_command(
     } else {
         None
     };
+    let git_metadata = git_root.as_deref().map(find_git_metadata).transpose()?;
     let scratch = tempfile::tempdir_in(&workspace)
         .context("Could not create sandbox temporary directory in workspace")?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
@@ -564,7 +704,7 @@ fn run_macos_sandboxed_command(
     let profile = build_macos_sandbox_profile(
         &workspace,
         git_root.as_deref(),
-        worktree_name,
+        worktree_action.is_some(),
         cargo_home.as_deref(),
         rustup_home.as_deref(),
     )?;
@@ -579,7 +719,7 @@ fn run_macos_sandboxed_command(
         .arg("-f")
         .arg(profile_file.path())
         .arg(program)
-        .current_dir(git_root.as_deref().unwrap_or(&workspace))
+        .current_dir(&workspace)
         .env_clear()
         .env("PATH", macos_command_path(cargo_home.as_deref()))
         .env("HOME", scratch.path())
@@ -588,25 +728,38 @@ fn run_macos_sandboxed_command(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
+    if let (Some(git_root), Some(metadata)) = (&git_root, &git_metadata) {
+        command
+            .env("GIT_DIR", &metadata.git_dir)
+            .env("GIT_COMMON_DIR", &metadata.common_dir)
+            .env("GIT_WORK_TREE", git_root);
+    }
     if let Some(cargo_home) = cargo_home {
         command.env("CARGO_HOME", cargo_home);
     }
     if let Some(rustup_home) = rustup_home {
         command.env("RUSTUP_HOME", rustup_home);
     }
-    if let Some(name) = worktree_name {
-        command.args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "worktree",
-            "add",
-            "--detach",
-        ]);
-        command
-            .arg(workspace.join(".agent-worktrees").join(name))
-            .arg("HEAD");
-    } else {
-        command.args(args);
+    match worktree_action {
+        Some(WorktreeAction::Add(name)) => {
+            command.args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "worktree",
+                "add",
+                "--detach",
+            ]);
+            command
+                .arg(workspace.join(".agent-worktrees").join(name))
+                .arg("HEAD");
+        }
+        Some(WorktreeAction::Remove(name)) => {
+            command.args(["-c", "core.hooksPath=/dev/null", "worktree", "remove"]);
+            command.arg(workspace.join(".agent-worktrees").join(name));
+        }
+        None => {
+            command.args(args);
+        }
     }
     run_bounded_command(command)
 }
@@ -628,7 +781,7 @@ fn sandbox_profile_path(path: &Path) -> anyhow::Result<String> {
 fn build_macos_sandbox_profile(
     workspace: &Path,
     git_root: Option<&Path>,
-    worktree_name: Option<&str>,
+    allow_git_metadata_write: bool,
     cargo_home: Option<&Path>,
     rustup_home: Option<&Path>,
 ) -> anyhow::Result<String> {
@@ -654,6 +807,9 @@ fn build_macos_sandbox_profile(
     ];
     if let Some(git_root) = git_root {
         read_paths.push(git_root.to_path_buf());
+        let metadata = find_git_metadata(git_root)?;
+        read_paths.push(metadata.git_dir);
+        read_paths.push(metadata.common_dir);
     }
     if let Some(cargo_home) = cargo_home {
         read_paths.push(cargo_home.join("bin"));
@@ -676,15 +832,11 @@ fn build_macos_sandbox_profile(
         sandbox_profile_path(workspace)?
     ));
     if let Some(git_root) = git_root {
-        if worktree_name.is_some() {
-            let git_dir = fs::canonicalize(git_root.join(".git"))
-                .context("Worktree creation requires an in-repository .git directory")?;
-            if !git_dir.starts_with(git_root) || !git_dir.is_dir() {
-                bail!("refusing to write Git metadata outside the repository");
-            }
+        if allow_git_metadata_write {
+            let metadata = find_git_metadata(git_root)?;
             profile.push_str(&format!(
                 "(allow file-write* (subpath {}))\n",
-                sandbox_profile_path(&git_dir)?
+                sandbox_profile_path(&metadata.common_dir)?
             ));
         }
     }
@@ -792,21 +944,26 @@ fn terminate_process_group(child_id: u32) -> anyhow::Result<()> {
     }
 }
 
-fn requested_worktree_name<'a>(program: &str, args: &'a [String]) -> Option<&'a str> {
+fn requested_worktree_action<'a>(program: &str, args: &'a [String]) -> Option<WorktreeAction<'a>> {
     if program != "git"
-        || args.len() != 7
+        || args.len() < 5
         || args[0] != "-c"
         || args[1] != git_hooks_disabled_path()
         || args[2] != "worktree"
-        || args[3] != "add"
-        || args[4] != "--detach"
-        || args[6] != "HEAD"
     {
         return None;
     }
-    let name = args[5].strip_prefix(".agent-worktrees/")?;
-    validate_worktree_name(name).ok()?;
-    Some(name)
+    if args.len() == 7 && args[3] == "add" && args[4] == "--detach" && args[6] == "HEAD" {
+        let name = args[5].strip_prefix(".agent-worktrees/")?;
+        validate_worktree_name(name).ok()?;
+        return Some(WorktreeAction::Add(name));
+    }
+    if args.len() == 5 && args[3] == "remove" {
+        let name = args[4].strip_prefix(".agent-worktrees/")?;
+        validate_worktree_name(name).ok()?;
+        return Some(WorktreeAction::Remove(name));
+    }
+    None
 }
 
 fn managed_code_name<'a>(path: &'a str, prefix: &str, suffix: &str) -> Option<&'a str> {
@@ -899,12 +1056,130 @@ fn prepare_worktree_target(workspace: &Path, name: &str) -> anyhow::Result<()> {
     }
 }
 
+fn prepare_worktree_removal(workspace: &Path, name: &str) -> anyhow::Result<()> {
+    validate_worktree_name(name)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve working directory")?;
+    find_git_root(&workspace)?;
+    let parent = workspace.join(".agent-worktrees");
+    let parent_metadata =
+        fs::symlink_metadata(&parent).context("Managed worktree directory does not exist")?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        bail!("managed worktree directory must be a real directory");
+    }
+    let parent =
+        fs::canonicalize(parent).context("Could not resolve managed worktree directory")?;
+    if !parent.starts_with(&workspace) {
+        bail!("managed worktree directory resolves outside the workspace");
+    }
+    let target = parent.join(name);
+    let metadata = fs::symlink_metadata(&target).context("Managed worktree does not exist")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed worktree target must be a real directory");
+    }
+    let target = fs::canonicalize(target).context("Could not resolve managed worktree")?;
+    if target.parent() != Some(parent.as_path()) {
+        bail!("managed worktree target resolves outside its directory");
+    }
+    Ok(())
+}
+
+pub fn resolve_managed_worktree(workspace: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    validate_worktree_name(name)?;
+    let workspace = fs::canonicalize(workspace).context("Could not resolve base workspace")?;
+    let parent = workspace.join(".agent-worktrees");
+    let parent_metadata =
+        fs::symlink_metadata(&parent).context("Managed worktree directory does not exist")?;
+    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
+        bail!("managed worktree directory must be a real directory");
+    }
+    let parent =
+        fs::canonicalize(parent).context("Could not resolve managed worktree directory")?;
+    if !parent.starts_with(&workspace) {
+        bail!("managed worktree directory resolves outside the base workspace");
+    }
+    let target = parent.join(name);
+    let metadata = fs::symlink_metadata(&target).context("Managed worktree does not exist")?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        bail!("managed worktree target must be a real directory");
+    }
+    let target = fs::canonicalize(target).context("Could not resolve managed worktree")?;
+    if target.parent() != Some(parent.as_path()) {
+        bail!("managed worktree target resolves outside its directory");
+    }
+    let output = run_workspace_command(
+        &workspace,
+        "git",
+        &[
+            "worktree".to_owned(),
+            "list".to_owned(),
+            "--porcelain".to_owned(),
+        ],
+    )?;
+    let stdout = output
+        .split_once("\nstdout:\n")
+        .map(|(_, stdout)| stdout)
+        .context("Git worktree listing did not include standard output")?;
+    if !stdout.lines().any(|line| {
+        line.strip_prefix("worktree ")
+            .and_then(|path| fs::canonicalize(path).ok())
+            .is_some_and(|path| path == target)
+    }) {
+        bail!("directory is not a registered Git worktree: {stdout}");
+    }
+    Ok(target)
+}
+
 pub(crate) fn find_git_root(workspace: &Path) -> anyhow::Result<PathBuf> {
     workspace
         .ancestors()
-        .find(|path| path.join(".git").is_dir())
+        .find(|path| path.join(".git").is_dir() || path.join(".git").is_file())
         .map(Path::to_path_buf)
-        .context("Git command requires a repository with an in-tree .git directory")
+        .context("Git command requires a repository with a .git directory or worktree file")
+}
+
+pub(crate) fn find_git_metadata(git_root: &Path) -> anyhow::Result<GitMetadata> {
+    let dot_git = git_root.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        fs::canonicalize(dot_git).context("Could not resolve Git metadata directory")?
+    } else {
+        let contents = fs::read_to_string(&dot_git).context("Could not read Git worktree file")?;
+        let target = contents
+            .trim()
+            .strip_prefix("gitdir:")
+            .context("Invalid Git worktree file")?
+            .trim();
+        let target = PathBuf::from(target);
+        fs::canonicalize(if target.is_absolute() {
+            target
+        } else {
+            git_root.join(target)
+        })
+        .context("Could not resolve Git worktree metadata")?
+    };
+    if !git_dir.is_dir() {
+        bail!("Git metadata path is not a directory");
+    }
+    let common_dir_file = git_dir.join("commondir");
+    let common_dir = match fs::read_to_string(&common_dir_file) {
+        Ok(relative) => {
+            let path = PathBuf::from(relative.trim());
+            fs::canonicalize(if path.is_absolute() {
+                path
+            } else {
+                git_dir.join(path)
+            })
+            .context("Could not resolve shared Git metadata directory")?
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+        Err(error) => return Err(error).context("Could not read shared Git metadata path"),
+    };
+    if !common_dir.is_dir() || !git_dir.starts_with(&common_dir) {
+        bail!("Git metadata directories are not in a valid worktree layout");
+    }
+    Ok(GitMetadata {
+        git_dir,
+        common_dir,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -1155,6 +1430,33 @@ mod tests {
                 .contains("not supported")
         );
         assert!(validate_workspace_command("cargo", &["run".to_owned()]).is_err());
+        assert!(
+            validate_workspace_command(
+                "git",
+                &[
+                    "-c".to_owned(),
+                    git_hooks_disabled_path().to_owned(),
+                    "worktree".to_owned(),
+                    "remove".to_owned(),
+                    ".agent-worktrees/../outside".to_owned(),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            validate_workspace_command(
+                "git",
+                &[
+                    "-c".to_owned(),
+                    git_hooks_disabled_path().to_owned(),
+                    "worktree".to_owned(),
+                    "remove".to_owned(),
+                    "--force".to_owned(),
+                    ".agent-worktrees/topic".to_owned(),
+                ],
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -1170,7 +1472,7 @@ mod tests {
         let profile = build_macos_sandbox_profile(
             &canonical_workspace,
             Some(&canonical_parent),
-            Some("topic"),
+            true,
             None,
             None,
         )
@@ -1356,6 +1658,31 @@ mod tests {
 
         assert!(output.contains("Exit status: 0"), "{output}");
         assert!(workspace.join(".agent-worktrees/test/README.md").is_file());
+        let target =
+            resolve_managed_worktree(&workspace, "test").expect("resolve managed worktree");
+        assert_eq!(
+            target,
+            fs::canonicalize(workspace.join(".agent-worktrees/test")).expect("canonical worktree")
+        );
+        let output =
+            run_workspace_command(&target, "git", &["status".to_owned(), "--short".to_owned()])
+                .expect("run Git status from switched worktree");
+        assert!(output.contains("Exit status: 0"), "{output}");
+
+        let remove_args = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "remove",
+            ".agent-worktrees/test",
+        ]
+        .map(str::to_owned);
+        assert!(validate_workspace_command("git", &remove_args).is_ok());
+        let output =
+            run_workspace_command(&workspace, "git", &remove_args).expect("remove worktree");
+        assert!(output.contains("Exit status: 0"), "{output}");
+        assert!(!workspace.join(".agent-worktrees/test").exists());
+        assert!(resolve_managed_worktree(&workspace, "test").is_err());
     }
 
     #[cfg(unix)]
